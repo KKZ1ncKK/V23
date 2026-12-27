@@ -1,35 +1,49 @@
---[[
- ╔═══════════════════════════════════════════════════════════════════════╗
- ║  DeltaCore V6 — Project Delta                                               
- ║  Обновлено на основе дампов: ServerTemplate, InspectionBox.ItemInfo,  
- ║  VitalSigns, ProtectionSatus, LastVerifiedPos, 82 remote'ов, слоты    
- ║  Backpack1..36 / ChestRig1..12 / Pants1..6 / Shirt1..6                 
- ║  Matcha-only. Built on DCUI V5 core.                                   
- ╚═══════════════════════════════════════════════════════════════════════╝
-]]
+-- DeltaCore V5 + Rage tab — self-contained (Project Delta, Matcha only)
+-- Sklej vse 14 chastey podryad v odin fayl delta_rage.lua
 
 local RunService  = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
-local Players     = game:GetService("Players")
-local RS          = game:GetService("ReplicatedStorage")
-local WS          = game:GetService("Workspace")
-local LP          = Players.LocalPlayer
+
+-- service cache (0.19-1.6 ms per call -> 0.0004 ms)
+local svcSeen, svcGame = {}, nil
+local function Svc(name)
+    local g = game.Address
+    if g ~= svcGame then svcSeen, svcGame = {}, g end
+    local s = svcSeen[name]
+    if not s then s = game:GetService(name); svcSeen[name] = s end
+    return s
+end
+
+-- loop timer bookkeeping
+local loopOf = setmetatable({}, { __mode = "k" })
+local function Sleep(t)
+    local rec = loopOf[coroutine.running()]
+    if rec then
+        local d = os.clock() - rec.t0
+        rec.n, rec.sum = rec.n + 1, rec.sum + d
+        if d > rec.worst then rec.worst = d end
+    end
+    local r = t and task.wait(t) or task.wait()
+    if rec then rec.t0 = os.clock() end
+    return r
+end
 
 if _G.__DCUI_CLEANUP then pcall(_G.__DCUI_CLEANUP) end
 
-local V2, V3, RGB, HSV = Vector2.new, Vector3.new, Color3.fromRGB, Color3.fromHSV
+local V2, RGB, HSV = Vector2.new, Color3.fromRGB, Color3.fromHSV
 local floor, max, min = math.floor, math.max, math.min
 local function clamp(v, a, b) if v < a then return a elseif v > b then return b end return v end
 
 local FONTS = Drawing.Fonts or {}
 local FONT  = FONTS.UI or 0
 local FS    = 13
+
 local OPACITY, TEXT_OUTLINE = 1, true
 local function alpha(a) return (a or 1) * OPACITY end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Тема
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Theme (Sierra palette)
+---------------------------------------------------------------------------------------------
 local T = {
     Outer = RGB(8, 8, 8), Frame = RGB(38, 38, 38), Bg = RGB(24, 24, 24), Panel = RGB(30, 30, 30),
     Border = RGB(54, 54, 54), Row = RGB(38, 38, 38), Hover = RGB(50, 50, 50), Tab = RGB(34, 34, 34),
@@ -45,9 +59,9 @@ local HUE_N = 24
 local HUE = {}
 for i = 1, HUE_N do HUE[i] = HSV((i - 1) / (HUE_N - 1) * 0.999, 1, 1) end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Пул Drawing-объектов
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Drawing pool
+---------------------------------------------------------------------------------------------
 local Pool, Used = {}, {}
 local KX = { Position = "_px", Size = "_sx", From = "_fx", To = "_tx" }
 local KY = { Position = "_py", Size = "_sy", From = "_fy", To = "_ty" }
@@ -93,7 +107,8 @@ end
 local function Rect(x, y, w, h, col, z, a)
     if w <= 0 or h <= 0 then return end
     local e = acquire("Square", z); if not e then return end
-    P(e, "Filled", true); PV(e, "Position", x, y); PV(e, "Size", w, h)
+    P(e, "Filled", true)
+    PV(e, "Position", x, y); PV(e, "Size", w, h)
     P(e, "Color", col); P(e, "Transparency", alpha(a))
 end
 
@@ -129,14 +144,10 @@ local function Txt(s, x, y, col, z, center, a, font)
     P(e, "Transparency", alpha(a))
 end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Ширина текста (оценка — Matcha.TextBounds заглушка)
--- ═══════════════════════════════════════════════════════════════════════
 local FONT_FACTOR = { [0] = 7 / 13, [1] = 0.50, [2] = 0.53, [4] = 0.60, [5] = 0.60, [7] = 0.55, [8] = 0.48 }
 local PROPORTIONAL = { [1] = true, [2] = true, [4] = true, [8] = true }
 if FONTS.ProximaSoftBold then FONT_FACTOR[FONTS.ProximaSoftBold], PROPORTIONAL[FONTS.ProximaSoftBold] = 0.55, true end
 local mcache, mcount = {}, 0
-
 local function charUnits(c)
     if c == " " then return 0.6 end
     if c:find("[iljtfrI1%.,'!|:;%(%)%[%]]") then return 0.55 end
@@ -167,7 +178,6 @@ local function setFontRaw(font, size)
     FONT, FS = font or FONT, size or FS
     mcache, mcount, fitCache = {}, 0, {}
 end
-
 local function fit(s, w)
     if TW(s) <= w then return s end
     w = floor(w)
@@ -182,9 +192,9 @@ local function fit(s, w)
     return out
 end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Ввод
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Input
+---------------------------------------------------------------------------------------------
 local In = { x = 0, y = 0, down = false, click = false, rdown = false, rclick = false,
              used = false, rused = false, active = false, block = false, ovClick = false }
 local keyNow, keyLast = {}, {}
@@ -222,30 +232,23 @@ local function hover(x, y, w, h) return not In.block and rawHover(x, y, w, h) en
 local function takeClick() if In.click and not In.used then In.used = true; return true end return false end
 local function takeRClick() if In.rclick and not In.rused then In.rused = true; return true end return false end
 
--- ═══════════════════════════════════════════════════════════════════════
--- DCUI state
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Library state
+---------------------------------------------------------------------------------------------
 local DCUI = {
-    Title = "DeltaCore", Subtitle = "V6",
+    Title = "DeltaCore", Subtitle = "V5",
     X = 200, Y = 100, W = 480, H = 640, MinW = 420, MinH = 360,
     Open = true, MenuKey = "Insert", Folder = "DeltaCore",
     Flags = {}, Tabs = {}, Binds = {}, Notes = {}, Feeds = {}, Huds = {},
     ActiveTab = nil, overlay = nil, drag = nil, capture = nil, focus = nil,
     hovRow = nil, hovNow = nil, hovT = 0, frame = 0, dead = false,
-    -- новые поля
-    RemoteLog = {},          -- лог вызовов ремоутов
-    WeaponCache = {},        -- кэш баллистики оружия
-    ServerTemplate = nil,    -- баллистика с сервера
-    Vital = {},              -- VitalSigns
-    Protection = {},         -- ProtectionSatus
-    Stats = {},              -- InspectionBox statы
-    Enemies = {},            -- LastVerifiedPos врагов
 }
 _G.DCUI = DCUI
 
 local HEADER, GAP, PAD = 22, 8, 6
 local RH = { Toggle = 19, Keybind = 19, Colorpicker = 19, Label = 17, Divider = 12,
              Button = 23, Slider = 35, Dropdown = 38, Textbox = 23 }
+
 local function EX() return max(0, FS - 13) end
 local function rowH(kind)
     local base = RH[kind]
@@ -255,7 +258,12 @@ local function rowH(kind)
 end
 
 local function hex(c) return string.format("#%02X%02X%02X", floor(c.R * 255 + 0.5), floor(c.G * 255 + 0.5), floor(c.B * 255 + 0.5)) end
-local function isColor(v) local ok, r = pcall(function() return v.R end); return ok and type(r) == "number" end
+
+local function isColor(v)
+    local ok, r = pcall(function() return v.R end)
+    return ok and type(r) == "number"
+end
+
 local function toHSV(c)
     local r, g, b = c.R, c.G, c.B
     local mx, mn = max(r, g, b), min(r, g, b)
@@ -266,6 +274,7 @@ local function toHSV(c)
     end
     return h, (mx > 0) and d / mx or 0, mx
 end
+
 local function toColor(v)
     if v == nil then return nil end
     if type(v) == "table" then
@@ -286,22 +295,26 @@ local function toColor(v)
     if isColor(v) then return v end
     return nil
 end
+
 local function stepFmt(step)
     if step >= 1 and step % 1 == 0 then return "%d" end
     local dec = tostring(step):match("%.(%d+)")
     return "%." .. (dec and #dec or 2) .. "f"
 end
+
 local function roundStep(r, v)
     v = clamp(tonumber(v) or r.min, r.min, r.max)
     v = floor((v - r.min) / r.step + 0.5) * r.step + r.min
     return clamp(tonumber(string.format("%.4f", v)), r.min, r.max)
 end
+
 local function listHas(list, s) for _, v in ipairs(list) do if v == s then return true end end return false end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Row / Tab / Section (упрощено, но работоспособно)
--- ═══════════════════════════════════════════════════════════════════════
-local Row = {}; Row.__index = Row
+---------------------------------------------------------------------------------------------
+-- Rows
+---------------------------------------------------------------------------------------------
+local Row = {}
+Row.__index = Row
 
 local function fire(r)
     if not r.cb then return end
@@ -346,16 +359,46 @@ function Row:Set(v, silent)
     return self
 end
 function Row:Reset() return self:Set(self.default) end
+function Row:SetText(t) self.name = tostring(t); return self end
+function Row:Tooltip(t) self.tip = t; return self end
 function Row:SetVisible(b) self.visible = b and true or false; return self end
 function Row:DependsOn(parent) self.parent = parent; return self end
-function Row:IsActivated() if self.kind == "Keybind" then return self.active end return self.value and true or false end
-function Row:UpdateChoices(list) if type(list) == "function" then list = list() end self.choices = type(list) == "table" and list or {}; return self end
+function Row:SetDisabled(b, why)
+    b = b and true or false
+    if b == (self.disabled or false) then return self end
+    self.disabled = b
+    if b then self.tipWas, self.tip = self.tip, why or self.tip
+    else self.tip, self.tipWas = self.tipWas, nil end
+    return self
+end
+function Row:SetMode(m) self.mode = m; return self end
+function Row:IsActivated()
+    if self.kind == "Keybind" then return self.active end
+    return self.value and true or false
+end
+function Row:UpdateChoices(list)
+    if type(list) == "function" then list = list() end
+    self.choices = type(list) == "table" and list or {}
+    return self
+end
+function Row:AddChoice(s) if not listHas(self.choices, s) then self.choices[#self.choices + 1] = s end return self end
+function Row:ClearChoices() self.choices = {}; return self end
 function Row:AddKeybind(key, mode, cb)
     self.bind = { key = (key and KEYS[key]) and key or "None", mode = mode or "Toggle", cb = cb }
     DCUI.Binds[#DCUI.Binds + 1] = self
     return self
 end
 
+local function rowShown(r)
+    if not r.visible then return false end
+    local p = r.parent
+    if p and (not p.value or not rowShown(p)) then return false end
+    return true
+end
+
+---------------------------------------------------------------------------------------------
+-- Window / Tab / Section
+---------------------------------------------------------------------------------------------
 local Win, Tab, Section = {}, {}, {}
 Win.__index, Tab.__index, Section.__index = Win, Tab, Section
 
@@ -370,7 +413,8 @@ end
 
 function DCUI:CreateWindow(o)
     o = o or {}
-    self.Title = o.title or self.Title; self.Subtitle = o.subtitle or self.Subtitle
+    self.Title = o.title or o.name or self.Title
+    self.Subtitle = o.subtitle or self.Subtitle
     if o.size then self.W, self.H = max(self.MinW, o.size[1]), max(self.MinH, o.size[2]) end
     if o.position then self.X, self.Y = o.position[1], o.position[2] end
     if o.menuKey and KEYS[o.menuKey] then self.MenuKey = o.menuKey end
@@ -386,6 +430,7 @@ function Win:Tab(name)
     if not DCUI.ActiveTab then DCUI.ActiveTab = tab end
     return tab
 end
+Win.Page = Win.Tab
 
 local function newSection(tab, name, group)
     local s = setmetatable({ name = tostring(name), tab = tab, rows = {}, group = group }, Section)
@@ -414,30 +459,36 @@ function Section:Toggle(name, default, cb, tip)
     local r = newRow(self, "Toggle", name, { cb = cb, tip = tip })
     r.value = default and true or false; r.default = r.value; return r
 end
+
 function Section:Slider(name, default, step, mn, mx, suffix, cb, tip)
     local r = newRow(self, "Slider", name, { cb = cb, tip = tip, suffix = suffix or "" })
     r.step, r.min, r.max = (step and step > 0) and step or 1, mn or 0, mx or 100
     if r.max <= r.min then r.max = r.min + r.step end
-    r.fmt = stepFmt(r.step); r.value = roundStep(r, default or r.min); r.default = r.value
-    return r
+    r.fmt = stepFmt(r.step); r.value = roundStep(r, default or r.min); r.default = r.value; return r
 end
+
 function Section:Dropdown(name, default, choices, multi, cb, tip)
     local r = newRow(self, "Dropdown", name, { cb = cb, tip = tip, multi = multi and true or false })
     r:UpdateChoices(choices or {}); r.value = normalize(r, default) or {}; r.default = r.value; return r
 end
+
 function Section:Colorpicker(name, default, cb, tip)
     local r = newRow(self, "Colorpicker", name, { cb = cb, tip = tip })
     r.value = toColor(default) or T.Knob; r.h, r.s, r.v = toHSV(r.value); r.default = r.value; return r
 end
+Section.ColorPicker = Section.Colorpicker
+
 function Section:Keybind(name, default, cb, tip, mode)
     local r = newRow(self, "Keybind", name, { cb = cb, tip = tip, mode = mode or "Hold", active = false })
     r.value = normalize(r, default) or "None"; r.default = r.value
     DCUI.Binds[#DCUI.Binds + 1] = r; return r
 end
+
 function Section:Textbox(name, default, cb, tip)
     local r = newRow(self, "Textbox", name, { cb = cb, tip = tip })
     r.value = default ~= nil and tostring(default) or ""; r.default = r.value; return r
 end
+
 function Section:Button(name, cb, tip) return newRow(self, "Button", name, { cb = cb, tip = tip }) end
 function Section:Label(text)
     local fn = type(text) == "function" and text or nil
@@ -445,13 +496,17 @@ function Section:Label(text)
 end
 function Section:Divider(text) return newRow(self, "Divider", text or "", {}) end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Публичный API DCUI
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Public API
+---------------------------------------------------------------------------------------------
 function DCUI:SetValue(path, v) local r = self.Flags[path]; if r then r:Set(v) return true end return false end
 function DCUI:GetValue(path) local r = self.Flags[path]; if r then return r:Get() end return nil end
 function DCUI:GetRow(path) return self.Flags[path] end
-function DCUI:SetAccent(c1) T.Accent = toColor(c1) or T.Accent; return self end
+function DCUI:SetAccent(c1) T.Accent = toColor(c1) or T.Accent return self end
+function DCUI:SetMenuKey(k)
+    if KEYS[k] then self.MenuKey = k; if self.menuKeyRow then self.menuKeyRow:Set(k, true) end end
+    return self
+end
 function DCUI:IsOpen() return self.Open end
 function DCUI:SetOpen(b)
     self.Open = b and true or false
@@ -462,728 +517,13 @@ function DCUI:SetOpen(b)
     return self
 end
 function DCUI:Toggle() return self:SetOpen(not self.Open) end
+
 function DCUI:Notify(title, body, dur, kind)
     local n = self.Notes
     n[#n + 1] = { title = tostring(title or ""), body = body and tostring(body) or "", t = tick(), dur = dur or 4, kind = kind }
     while #n > 6 do table.remove(n, 1) end
 end
-function DCUI:AddHud(fn) self.Huds[#self.Huds + 1] = fn; return fn end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Crumb-логгер
--- ═══════════════════════════════════════════════════════════════════════
-local crumbs, crumbN, crumbAt, crumbLast, crumbRep = {}, 0, 0, nil, 0
-function DCUI.Crumb(s, quiet)
-    if s == crumbLast then
-        crumbRep = crumbRep + 1
-        crumbs[(crumbN - 1) % 80 + 1] = string.format("%.2f %s x%d", os.clock(), s, crumbRep)
-        if not quiet then DCUI.crumbDirty = true end
-        return
-    end
-    crumbLast, crumbRep = s, 1
-    crumbN = crumbN + 1
-    crumbs[(crumbN - 1) % 80 + 1] = string.format("%.2f %s", os.clock(), s)
-    if not quiet then DCUI.crumbDirty = true end
-end
-
-function DCUI.CrumbFlush(force)
-    local now = os.clock()
-    if not force and (now - crumbAt < 1 or (not DCUI.crumbDirty and now - crumbAt < 10)) then return end
-    crumbAt, DCUI.crumbDirty = now, false
-    local okD, date = pcall(os.date, "%H:%M:%S")
-    local out = { string.format("%s  clock %.2f", okD and date or "?", now) }
-    for i = math.max(1, crumbN - 79), crumbN do out[#out + 1] = crumbs[(i - 1) % 80 + 1] end
-    pcall(makefolder, DCUI.Folder)
-    pcall(writefile, DCUI.Folder .. "\\crashlog.txt", table.concat(out, "\n"))
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- Служебные: Svc, Sleep, Loop, Attr, Http
--- ═══════════════════════════════════════════════════════════════════════
-local svcSeen, svcGame = {}, nil
-local function Svc(name)
-    local g = game.Address
-    if g ~= svcGame then svcSeen, svcGame = {}, g end
-    local s = svcSeen[name]
-    if not s then s = game:GetService(name); svcSeen[name] = s end
-    return s
-end
-
-local loopOf = setmetatable({}, { __mode = "k" })
-local function Sleep(t)
-    local rec = loopOf[coroutine.running()]
-    if rec then
-        local d = os.clock() - rec.t0
-        rec.n, rec.sum = rec.n + 1, rec.sum + d
-        if d > rec.worst then rec.worst = d end
-    end
-    local r = t and task.wait(t) or task.wait()
-    if rec then rec.t0 = os.clock() end
-    return r
-end
-
-DCUI.Loops = {}
-function DCUI.Loop(name, fn, once)
-    local rec = { n = 0, sum = 0, worst = 0, restarts = 0, t0 = 0 }
-    DCUI.Loops[name] = rec
-    task.spawn(function()
-        loopOf[coroutine.running()] = rec
-        while not DCUI.dead do
-            rec.t0 = os.clock()
-            local ok, err = pcall(fn)
-            if once or DCUI.dead then break end
-            rec.restarts = rec.restarts + 1
-            DCUI.Crumb("loop " .. name .. " stopped" .. (ok and "" or ": " .. tostring(err)))
-            task.wait(1)
-        end
-    end)
-end
-
-local function Attr(inst, name)
-    if DCUI.serverLeft then return nil end
-    local prof = DCUI.AttrProf
-    if not prof then return inst:GetAttribute(name) end
-    local t = os.clock()
-    local v = inst:GetAttribute(name)
-    local ms = (os.clock() - t) * 1000
-    local p = prof[name] or { n = 0, ms = 0, worst = 0 }
-    prof[name] = p
-    p.n, p.ms = p.n + 1, p.ms + ms
-    if ms > p.worst then p.worst = ms end
-    return v
-end
-DCUI.Attr = Attr
-
-function DCUI.Http(url)
-    DCUI.Crumb("http " .. tostring(url):sub(1, 90))
-    DCUI.CrumbFlush(true)
-    local r = __MatchaHttpGet(url)
-    DCUI.Crumb("http done " .. (type(r) == "string" and #r or -1))
-    return r
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- World / offsets
--- ═══════════════════════════════════════════════════════════════════════
-local World = { ok = false, saved = {}, warned = false }
-DCUI.World = World
-
-local function wLoadOffsets()
-    local okV, running = pcall(getrbxversion)
-    local CACHE = "DeltaCore/offsets.txt"
-    local okC, raw = pcall(readfile, CACHE)
-    if not (okC and type(raw) == "string" and okV and raw:match('ClientVersion%s*=%s*"([^"]+)"') == running) then
-        local okF, got = pcall(function() return DCUI.Http("https://getvexor.fyi/offsets.hpp") end)
-        if not okF or type(got) ~= "string" or #got < 500 then return false, "couldn't download offsets" end
-        raw = got
-        if okV and raw:match('ClientVersion%s*=%s*"([^"]+)"') == running then pcall(writefile, CACHE, raw) end
-    end
-    local dumpVer = raw:match('ClientVersion%s*=%s*"([^"]+)"')
-    if not dumpVer or not okV or dumpVer ~= running then
-        return false, "offsets are for " .. tostring(dumpVer) .. ", Roblox is " .. tostring(okV and running or "unknown")
-    end
-    local parsed, ns = {}, nil
-    for line in raw:gmatch("[^\n]+") do
-        local n = line:match("namespace%s+(%w+)%s*{")
-        if n then ns = n; parsed[n] = parsed[n] or {} end
-        if ns then
-            local k, v = line:match("uintptr_t%s+(%w+)%s*=%s*(0x%x+)")
-            local n2 = tonumber(v)
-            if k and n2 and n2 > 0 then parsed[ns][k] = n2 end
-        end
-        if line:match("^%s*}") then ns = nil end
-    end
-    if not (parsed.Lighting and parsed.Atmosphere and parsed.ColorCorrectionEffect) then
-        return false, "offsets file has no Lighting data"
-    end
-    World.L, World.A, World.C, World.T, World.B, World.R, World.U, World.M = parsed.Lighting, parsed.Atmosphere, parsed.ColorCorrectionEffect, parsed.Terrain or {}, parsed.BloomEffect or {}, parsed.SunRaysEffect or {}, parsed.BlurEffect or {}, parsed.Misc or {}
-    World.S, World.Cam, World.DOF = parsed.Sky or {}, parsed.Camera or {}, parsed.DepthOfFieldEffect or {}
-    World.Hum = parsed.Humanoid or {}
-    World.PE = parsed.ParticleEmitter or {}
-    World.Inst = parsed.Instance or {}
-    World.Part, World.Prim, World.Plr = parsed.BasePart or {}, parsed.Primitive or {}, parsed.Player or {}
-    World.VE = parsed.VisualEngine or {}
-    return true
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- Mem — прямая память
--- ═══════════════════════════════════════════════════════════════════════
-DCUI.Mem = {}
-DCUI.Mem.GUI_VISIBLE = 0x345
-DCUI.Mem.prims = setmetatable({}, { __mode = "k" })
-
-function DCUI.Mem.partVec(part, field)
-    local B, Pr, I = World.Part, World.Prim, World.Inst
-    local off = Pr and Pr[field]
-    if not (off and B.Primitive and I.Parent and B.Primitive > I.Parent) then
-        return field == "Position" and part.Position or part.AssemblyLinearVelocity
-    end
-    local c = DCUI.Mem.prims[part]
-    if not c then
-        local a = part.Address
-        c = { a = a, prim = memory_read("uintptr", a + B.Primitive) }
-        DCUI.Mem.prims[part] = c
-    end
-    local span = B.Primitive - I.Parent
-    local head = memory_read("buffer", c.a + I.Parent, span + 8)
-    if not head or #head < span + 8 then return nil end
-    if c.prim == 0 or string.unpack("<I8", head, 1) == 0 or string.unpack("<I8", head, span + 1) ~= c.prim then return nil end
-    local vec = memory_read("buffer", c.prim + off, 12)
-    if not vec or #vec < 12 then return nil end
-    local x, y, z = string.unpack("<fff", vec)
-    if x ~= x or y ~= y or z ~= z or math.abs(x) > 1e6 or math.abs(y) > 1e6 or math.abs(z) > 1e6 then return nil end
-    return V3(x, y, z)
-end
-function DCUI.Mem.partPos(part) return DCUI.Mem.partVec(part, "Position") end
-function DCUI.Mem.partVel(part) return DCUI.Mem.partVec(part, "AssemblyLinearVelocity") end
-function DCUI.Mem.parented(addr)
-    local off = World.Inst and World.Inst.Parent
-    return off ~= nil and addr ~= 0 and memory_read("uintptr", addr + off) ~= 0
-end
-function DCUI.Mem.childOf(addr, parentAddr)
-    local off = World.Inst and World.Inst.Parent
-    if not off or not addr or not parentAddr then return true end
-    return memory_read("uintptr", addr + off) == parentAddr
-end
-
-DCUI.Pl = { at = -1 }
-function DCUI.PlayerSig()
-    local P = DCUI.Pl
-    local now = os.clock()
-    if P.sig and now - P.at < 0.004 then return P.sig, P.n end
-    local I = World.Inst
-    if not (I and I.ChildrenStart and I.ChildrenEnd and I.ChildrenStride) then return nil end
-    if not P.addr then
-        local okA, a = pcall(function() return Svc("Players").Address end)
-        if not okA or not a then return nil end
-        P.addr = a
-    end
-    local c = memory_read("uintptr", P.addr + I.ChildrenStart)
-    local se = memory_read("buffer", c, I.ChildrenEnd + 8)
-    if not se or #se < I.ChildrenEnd + 8 then P.sig, P.n, P.at = nil, nil, now return false, -1 end
-    local st, en = string.unpack("<I8", se, 1), string.unpack("<I8", se, I.ChildrenEnd + 1)
-    local n = (en - st) // I.ChildrenStride
-    if n < 0 or n > 400 then P.sig, P.n, P.at = nil, nil, now return false, -1 end
-    P.sig, P.n, P.at = n > 0 and memory_read("buffer", st, n * I.ChildrenStride) or "", n, now
-    return P.sig, n
-end
-
-DCUI.HUM_DEAD = 15
-function DCUI.HumRead(addr)
-    local H = World.Hum
-    if not (addr and H and H.Health and H.MaxHealth) then return nil end
-    local hp, mhp = memory_read("float", addr + H.Health), memory_read("float", addr + H.MaxHealth)
-    local dead = hp <= 0
-    if not dead and H.HumanoidState and H.HumanoidStateID then
-        local sp = memory_read("uintptr", addr + H.HumanoidState)
-        dead = sp ~= 0 and memory_read("int", sp + H.HumanoidStateID) == DCUI.HUM_DEAD
-    end
-    return hp, mhp, dead
-end
-
-function DCUI.PlayerList()
-    local P = DCUI.Pl
-    local sig = DCUI.PlayerSig()
-    if not sig or sig ~= P.listSig or not P.list then
-        local ok, l = pcall(function() return Svc("Players"):GetPlayers() end)
-        P.list, P.listSig = ok and l or {}, sig or nil
-    end
-    return P.list, sig
-end
-
-function DCUI.Mem.walk(root, fn, stop, budget)
-    local I = World.Inst
-    local cd, co, ce, st = I.ClassDescriptor, I.ChildrenStart, I.ChildrenEnd, I.ChildrenStride
-    if not (cd and co and ce and st) or co <= cd then return false end
-    budget = budget or 0.004
-    local span = co - cd + 8
-    local unpack, read, clock = string.unpack, memory_read, os.clock
-    local stack, top, count = { root }, 1, 0
-    local t = clock()
-    while top > 0 and count < 300000 do
-        local a = stack[top]; stack[top] = nil; top = top - 1; count = count + 1
-        local h = read("buffer", a + cd, span)
-        local desc, c = unpack("<I8", h, 1), unpack("<I8", h, span - 7)
-        if desc ~= 0 then
-            fn(a, desc)
-            if c ~= 0 then
-                local se = read("buffer", c, ce + 8)
-                local s, e = unpack("<I8", se, 1), unpack("<I8", se, ce + 1)
-                local n = (e - s) // st
-                if n > 0 and n <= 100000 then
-                    local raw = read("buffer", s, n * st)
-                    for i = 0, n - 1 do
-                        local ch = unpack("<I8", raw, i * st + 1)
-                        if ch ~= 0 then top = top + 1; stack[top] = ch end
-                    end
-                end
-            end
-        end
-        if clock() - t > budget then
-            Sleep(0.001)
-            if stop and stop() then return false end
-            t = clock()
-        end
-    end
-    return true
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- Загрузка offsets
--- ═══════════════════════════════════════════════════════════════════════
-local ok, msg = wLoadOffsets()
-World.ok, World.msg = ok, not ok and msg or nil
-if not ok and msg:find("^offsets are for") then
-    DCUI.VisualsOff = msg
-    DCUI.Outdated = true
-    DCUI.OutdatedMsg = { msg }
-end
-if DCUI.Boot and not DCUI.Boot.ready then DCUI.Boot.ready, DCUI.Boot.readyAt, DCUI.Boot.failed = true, tick(), not ok or nil end
-if not ok then
-    DCUI.Loop("offset retry", function()
-        while not DCUI.dead do
-            for _ = 1, 6000 do if DCUI.dead then return end; Sleep(0.1) end
-            local ok2, msg2 = wLoadOffsets()
-            if ok2 then
-                if DCUI.VisualsOff then
-                    DCUI.VisualsOff, DCUI.Outdated, DCUI.OutdatedMsg = nil, nil, nil
-                    DCUI:Notify("Visuals", "Offsets updated, reload to enable", 6, "success")
-                else
-                    if World.warned then DCUI:Notify("World", "Offsets updated", 4, "success") end
-                    World.ok, World.msg, World.warned = true, nil, false
-                end
-                return
-            end
-            World.msg = msg2
-        end
-    end, true)
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- PD — кэш игроков
--- ═══════════════════════════════════════════════════════════════════════
-DCUI.PD = { recs = {}, sig = nil, TTL = 8 }
-function DCUI.PD.listSig()
-    if not DCUI.PlayerSig then return nil end
-    local ok, sig = pcall(DCUI.PlayerSig)
-    if not ok then return nil end
-    return sig
-end
-function DCUI.PD.folder(name)
-    local PD = DCUI.PD
-    local g, now = game.Address, os.clock()
-    if not PD.root or PD.rootGame ~= g or now - PD.rootAt > 5 then
-        PD.root, PD.rootGame, PD.rootAt = Svc("ReplicatedStorage"):FindFirstChild("Players"), g, now
-    end
-    return PD.root and PD.root:FindFirstChild(name) or nil
-end
-function DCUI.PD.get(name)
-    local PD = DCUI.PD
-    local sig = PD.listSig()
-    if sig == false then return nil end
-    if sig ~= PD.sig then PD.recs, PD.sig = {}, sig end
-    local folder = PD.folder(name)
-    if not folder then PD.recs[name] = nil return nil end
-    local addr = folder.Address
-    local now = os.clock()
-    local r = PD.recs[name]
-    if r and sig and r.addr == addr and now - r.at < PD.TTL then r.at = now; return r end
-    local st = folder:FindFirstChild("Status")
-    local journey = st and st:FindFirstChild("Journey")
-    local uac = st and st:FindFirstChild("UAC")
-    r = { name = name, addr = addr, at = now, folder = folder, status = st or nil,
-        stats = journey and journey:FindFirstChild("Statistics") or nil,
-        uac = uac or nil, reports = uac and uac:FindFirstChild("Reports") or nil,
-        gv = st and st:FindFirstChild("GameplayVariables") or nil,
-        tags = st and st:FindFirstChild("ChatTags") or nil }
-    PD.recs[name] = (sig and r.stats) and r or nil
-    return r
-end
-function DCUI.PD.inventory(name)
-    if DCUI.PD.listSig() == false then return nil end
-    local folder = DCUI.PD.folder(name)
-    return folder and folder:FindFirstChild("Inventory") or nil
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- ServerPos — серверные позиции всех игроков (LastVerifiedPos)
--- ═══════════════════════════════════════════════════════════════════════
-DCUI.ServerPos = { by = {}, wantAt = -10, nodes = {}, sig = nil, outSince = {} }
-DCUI.FarOn = true
-function DCUI.ServerPos.get() DCUI.ServerPos.wantAt = os.clock(); return DCUI.ServerPos.by end
-
-function DCUI.ServerPos.one(name)
-    local S = DCUI.ServerPos
-    local n = S.nodes[name]
-    if not n then
-        local r = DCUI.PD.get(name)
-        if not (r and r.uac) then return nil end
-        n = { uac = r.uac, gv = r.gv }
-        S.nodes[name] = n
-    end
-    local v = Attr(n.uac, "LastVerifiedPos")
-    if type(v) ~= "table" or type(v.x) ~= "number" or type(v.y) ~= "number" or type(v.z) ~= "number"
-        or v.x ~= v.x or v.y ~= v.y or v.z ~= v.z then return nil end
-    local now = os.clock()
-    if not n.outAt or now - n.outAt >= 5 then
-        n.outAt = now
-        local dead = n.gv and Attr(n.gv, "DeadState")
-        local was = n.out
-        n.out = (n.gv ~= nil and Attr(n.gv, "Spawned") == false) or (type(dead) == "string" and dead ~= "")
-        if not n.out then S.outSince[name] = nil
-        elseif was == false then S.outSince[name] = now
-        elseif S.outSince[name] == nil then S.outSince[name] = -math.huge end
-    end
-    return { x = v.x, y = v.y, z = v.z, out = n.out, outSince = S.outSince[name] }
-end
-
-DCUI.Loop("server positions", function()
-    local S = DCUI.ServerPos
-    while not DCUI.dead do
-        if DCUI.Boot or os.clock() - S.wantAt > 3 then
-            if next(S.by) then S.by = {} end
-            Sleep(0.25)
-        else
-            local plist, sig = DCUI.PlayerList()
-            local by = {}
-            if sig ~= false then
-                if not sig or sig ~= S.sig then
-                    S.nodes, S.sig = {}, sig
-                    local here = {}
-                    for _, pl in ipairs(plist) do pcall(function() here[pl.Name] = true end) end
-                    for name in pairs(S.outSince) do if not here[name] then S.outSince[name] = nil end end
-                end
-                local okMe, me = pcall(function() return Svc("Players").LocalPlayer.Name end)
-                for _, pl in ipairs(plist) do
-                    Sleep(0.001)
-                    if DCUI.dead or DCUI.PD.listSig() ~= sig then by = nil break end
-                    pcall(function()
-                        local name = pl.Name
-                        if okMe and name == me then return end
-                        local e = DCUI.ServerPos.one(name)
-                        if e then e.uid, e.far = pl.UserId, pl.Character == nil end
-                        by[name] = e
-                    end)
-                end
-            end
-            if by then S.by = by end
-            Sleep(1)
-        end
-    end
-end)
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ НОВЫЙ МОДУЛЬ 1: UIReader — чтение UI значений PD
--- ═══════════════════════════════════════════════════════════════════════
-local PG = LP:FindFirstChild("PlayerGui")
-local MG = PG and PG:FindFirstChild("MainGui")
-local MF = MG and MG:FindFirstChild("MainFrame")
-
-local function safeText(inst, fallback)
-    if not inst then return fallback end
-    local ok, t = pcall(function() return inst.Text end)
-    if ok and type(t) == "string" and t ~= "" and t ~= "failed to fetch text" then return t end
-    return fallback
-end
-
-local function safeNum(inst)
-    local t = safeText(inst, nil)
-    if t then return tonumber(t:match("^(%-?[%d%.]+)")) end
-    return nil
-end
-
-local function path(root, ...)
-    local cur = root
-    for i = 1, select("#", ...) do
-        if not cur then return nil end
-        cur = cur:FindFirstChild(select(i, ...))
-    end
-    return cur
-end
-
--- 1. VitalSigns (Health/Hunger/Hydration/Radiation/Sanity/Speed)
-function DCUI.ReadVital()
-    if not MF then return {} end
-    local vs = path(MF, "BackpackFrame", "CharacterFrame", "VitalSigns")
-    if not vs then return {} end
-    local out = {}
-    for _, k in ipairs({ "Health", "Hunger", "Hydration", "Radiation", "Sanity", "Speed" }) do
-        local f = vs:FindFirstChild(k)
-        if f then
-            local num = f:FindFirstChild("Number") or path(f, "Frame", "Number") or path(f, "Frame", "Value")
-            local v = safeNum(num) or safeNum(f)
-            local s = safeText(num) or safeText(f)
-            if v then out[k] = v elseif s then out[k] = s end
-        end
-    end
-    return out
-end
-
--- 2. ProtectionSatus (6 resistов)
-function DCUI.ReadProtection()
-    if not MF then return {} end
-    local ps = path(MF, "BackpackFrame", "CharacterFrame", "ProtectionSatus")
-    if not ps then return {} end
-    local out = {}
-    for _, k in ipairs({ "Burn", "Electricity", "Explosion", "Melee", "Projectile", "Radiation" }) do
-        local f = ps:FindFirstChild(k)
-        if f then
-            local num = f:FindFirstChild("Number") or path(f, "Frame", "Number")
-            local v = safeNum(num) or safeNum(f)
-            if v then out[k] = v end
-        end
-    end
-    return out
-end
-
--- 3. InspectionBox.ItemInfo — статы оружия
-function DCUI.ReadWeaponStats()
-    if not MF then return {} end
-    local info = path(MF, "InteractionFrame", "InspectionBox", "BottomFrame", "ItemInfo")
-    if not info then return {} end
-    local out = {}
-    for _, stat in ipairs(info:GetChildren()) do
-        if stat.ClassName == "TextLabel" then
-            local num = stat:FindFirstChild("Number")
-                or path(stat, "Frame", "Number")
-                or path(stat, "Frame", "TextLabel")
-            local t = safeText(num) or safeText(stat)
-            if t and t ~= stat.Name then
-                local n = tonumber(t:match("^(%-?[%d%.]+)"))
-                out[stat.Name] = n or t
-            end
-        end
-    end
-    return out
-end
-
--- 4. EquippedItem / FireMode / ObjectHealth
-function DCUI.ReadEquipped()
-    if not MF then return {} end
-    local ifr = MF:FindFirstChild("InteractionFrame")
-    if not ifr then return {} end
-    local out = {}
-    out.name = safeText(ifr:FindFirstChild("EquipedItem"), safeText(ifr:FindFirstChild("EquippedItem")))
-    out.fire_mode = safeText(ifr:FindFirstChild("FireMode"))
-    local eq = ifr:FindFirstChild("EquippedItem")
-    if eq then
-        local frame = eq:FindFirstChild("Frame")
-        if frame then
-            out.item = safeText(frame:FindFirstChild("Item"))
-            out.ammo = safeText(frame:FindFirstChild("Ammo"))
-            out.mode = safeText(frame:FindFirstChild("Mode"))
-        end
-    end
-    local topbar = ifr:FindFirstChild("TopBar")
-    if topbar then
-        local oh = topbar:FindFirstChild("ObjectHealth")
-        if oh then
-            out.object_health = safeText(oh:FindFirstChild("TextLabel"))
-        end
-        local gungame = topbar:FindFirstChild("GunGameProgress")
-        if gungame then
-            local t = gungame:FindFirstChild("Template")
-            if t then out.gungame_kills = safeNum(t:FindFirstChild("Kills")) end
-        end
-        local exit = topbar:FindFirstChild("Exit")
-        if exit then
-            out.exit_text = safeText(exit:FindFirstChild("ExitTextMain"))
-        end
-    end
-    return out
-end
-
--- 5. Обновление кэшей (Loop)
-DCUI.Loop("ui reader", function()
-    while not DCUI.dead do
-        if not DCUI.Boot then
-            pcall(function() DCUI.Vital = DCUI.ReadVital() end)
-            pcall(function() DCUI.Protection = DCUI.ReadProtection() end)
-            pcall(function() DCUI.Stats = DCUI.ReadWeaponStats() end)
-            pcall(function() DCUI.Equipped = DCUI.ReadEquipped() end)
-        end
-        Sleep(0.5)
-    end
-end)
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ НОВЫЙ МОДУЛЬ 2: ServerTemplate — реальная баллистика
--- ═══════════════════════════════════════════════════════════════════════
-DCUI.Loop("server template", function()
-    while not DCUI.dead do
-        if not DCUI.Boot then
-            local servers = RS:FindFirstChild("Servers")
-            if servers then
-                local st = servers:FindFirstChild("ServerTemplate")
-                if st then
-                    local data = {}
-                    for _, k in ipairs({
-                        "MuzzleVelocity", "Damage", "ArmorPen", "Drag",
-                        "ProjectileDrop", "ProjectileWidth", "RecoilStrength",
-                        "Tracer", "CallSign"
-                    }) do
-                        local v = Attr(st, k)
-                        if v ~= nil then data[k] = v end
-                    end
-                    DCUI.ServerTemplate = data
-                end
-            end
-        end
-        Sleep(5)
-    end
-end)
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ НОВЫЙ МОДУЛЬ 3: RemoteProxy — вызов 82 PD-ремоутов
--- ═══════════════════════════════════════════════════════════════════════
-DCUI.RemoteProxy = {}
-local REMOTES_ROOT = RS:FindFirstChild("Remotes")
-
-local function getRemote(name)
-    if not REMOTES_ROOT then return nil end
-    return REMOTES_ROOT:FindFirstChild(name)
-end
-
-function DCUI.RemoteProxy.fire(name, ...)
-    local r = getRemote(name)
-    if not r then return false, "no remote: " .. name end
-    if not r:IsA("RemoteEvent") then return false, "not an event: " .. name end
-    local args = table.pack(...)
-    local ok, err = pcall(function()
-        r:FireServer(table.unpack(args, 1, args.n))
-    end)
-    DCUI.Crumb("remote fire " .. name .. (ok and "" or (": " .. tostring(err))))
-    return ok, err
-end
-
-function DCUI.RemoteProxy.invoke(name, ...)
-    local r = getRemote(name)
-    if not r then return false, "no remote: " .. name end
-    if not r:IsA("RemoteFunction") then return false, "not a function: " .. name end
-    local args = table.pack(...)
-    local ok, res = pcall(function()
-        return r:InvokeServer(table.unpack(args, 1, args.n))
-    end)
-    DCUI.Crumb("remote invoke " .. name .. (ok and "" or (": " .. tostring(res))))
-    if ok then return true, res end
-    return false, res
-end
-
--- удобные обёртки
-DCUI.RemoteProxy.changeSkin = function(item, skin, allParts)
-    return DCUI.RemoteProxy.invoke("ChangeSkin", item, skin or "Default", allParts == true)
-end
-DCUI.RemoteProxy.repair = function(item)
-    return DCUI.RemoteProxy.invoke("Repair", item)
-end
-DCUI.RemoteProxy.radio = function(trackId)
-    return DCUI.RemoteProxy.invoke("Radio", trackId)
-end
-DCUI.RemoteProxy.exit = function()
-    return DCUI.RemoteProxy.fire("Exit")
-end
-DCUI.RemoteProxy.consume = function(item)
-    return DCUI.RemoteProxy.fire("Consume", item)
-end
-DCUI.RemoteProxy.dropItem = function(item, amount)
-    return DCUI.RemoteProxy.fire("DropItem", item, amount)
-end
-DCUI.RemoteProxy.trade = function(targetPlayer, ...)
-    return DCUI.RemoteProxy.invoke("Trade", targetPlayer, ...)
-end
-DCUI.RemoteProxy.clanManage = function(action, ...)
-    return DCUI.RemoteProxy.invoke("ClanManage", action, ...)
-end
-DCUI.RemoteProxy.teleport = function(serverData)
-    return DCUI.RemoteProxy.invoke("Teleport", {
-        ServerName = serverData.ServerName or "",
-        MapId = serverData.MapId,
-        PlaceId = serverData.PlaceId,
-        JobId = serverData.JobId,
-    })
-end
-DCUI.RemoteProxy.fireProjectile = function(...)
-    return DCUI.RemoteProxy.invoke("FireProjectile", ...)
-end
-DCUI.RemoteProxy.spawnCharacter = function(...)
-    return DCUI.RemoteProxy.invoke("SpawnCharacter", ...)
-end
-DCUI.RemoteProxy.loot = function(container)
-    return DCUI.RemoteProxy.invoke("Loot", container)
-end
-DCUI.RemoteProxy.take = function(item, ...)
-    return DCUI.RemoteProxy.fire("Take", item, ...)
-end
-DCUI.RemoteProxy.equip = function(item)
-    return DCUI.RemoteProxy.fire("Equip", item)
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ НОВЫЙ МОДУЛЬ 4: InspectionStats — статы оружия по имени (кэш)
--- ═══════════════════════════════════════════════════════════════════════
-DCUI.WeaponCache = {}
-
-function DCUI.GetWeaponStats(weaponName)
-    if not weaponName then return nil end
-    local cached = DCUI.WeaponCache[weaponName]
-    if cached and os.clock() - cached.at < 30 then return cached.data end
-    -- читаем текущие статы из InspectionBox (если это то оружие)
-    local cur = DCUI.Equipped and DCUI.Equipped.name
-    if cur == weaponName and DCUI.Stats then
-        DCUI.WeaponCache[weaponName] = { data = DCUI.Stats, at = os.clock() }
-        return DCUI.Stats
-    end
-    return cached and cached.data or nil
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ НОВЫЙ МОДУЛЬ 5: EnemiesTracker — GodMode/Invisible/Premium/LastVerifiedPos
--- ═══════════════════════════════════════════════════════════════════════
-DCUI.Enemies = {}
-
-DCUI.Loop("enemies tracker", function()
-    while not DCUI.dead do
-        if not DCUI.Boot then
-            local playersFolder = DCUI.PD.folder and Svc("ReplicatedStorage"):FindFirstChild("Players")
-            if playersFolder then
-                local me = LP.Name
-                local out = {}
-                for _, folder in ipairs(playersFolder:GetChildren()) do
-                    local name = folder.Name
-                    if name ~= me then
-                        local st = folder:FindFirstChild("Status")
-                        local gv = st and st:FindFirstChild("GameplayVariables")
-                        local uac = st and st:FindFirstChild("UAC")
-                        if gv and uac then
-                            local e = {
-                                name = name,
-                                god = Attr(gv, "GodMode") == true,
-                                invisible = Attr(gv, "Invisible") == true,
-                                premium = tonumber(Attr(gv, "PremiumLevel")) or 0,
-                                spawned = Attr(gv, "Spawned"),
-                                dead = Attr(gv, "DeadState"),
-                                leaning = Attr(gv, "Leaning"),
-                                crouch = Attr(gv, "Crouching") or Attr(gv, "Crouch"),
-                            }
-                            local pos = Attr(uac, "LastVerifiedPos")
-                            if type(pos) == "table" and type(pos.x) == "number" then
-                                e.pos = { x = pos.x, y = pos.y, z = pos.z }
-                            end
-                            out[name] = e
-                        end
-                    end
-                end
-                DCUI.Enemies = out
-            end
-        end
-        Sleep(2)
-    end
-end)
-
--- ═══════════════════════════════════════════════════════════════════════
--- Config save/load (упрощено)
--- ═══════════════════════════════════════════════════════════════════════
 local function cfgPath(name) return DCUI.Folder .. "\\" .. name .. ".json" end
 local function cleanName(name) return (tostring(name or ""):gsub("[^%w%-_ ]", "")) end
 
@@ -1204,22 +544,21 @@ end
 
 function DCUI:SaveConfig(name)
     name = cleanName(name)
-    if name == "" then self:Notify("Config", "Enter a config name", 3, "warning") return false end
+    if name == "" then self:Notify("Config", "Enter a config name first", 3, "warning") return false end
     local okE, json = pcall(function() return HttpService:JSONEncode(self:PackConfig()) end)
-    if not okE then self:Notify("Config", "Encode failed", 4, "error") return false end
+    if not okE then self:Notify("Config", "Encode failed: " .. tostring(json), 4, "error") return false end
     pcall(makefolder, self.Folder)
     local okW, err = pcall(writefile, cfgPath(name), json)
     if not okW then self:Notify("Config", "Write failed: " .. tostring(err), 4, "error") return false end
-    self:Notify("Config", "Saved " .. name, 3, "success")
-    return true
+    self:Notify("Config", "Saved " .. name, 3, "success"); return true
 end
 
 function DCUI:LoadConfig(name)
     name = cleanName(name)
     local okR, raw = pcall(readfile, cfgPath(name))
-    if not okR or type(raw) ~= "string" then self:Notify("Config", "Not found", 3, "error") return false end
+    if not okR or type(raw) ~= "string" then self:Notify("Config", "Not found: " .. name, 3, "error") return false end
     local okD, data = pcall(function() return HttpService:JSONDecode(raw) end)
-    if not okD or type(data) ~= "table" then self:Notify("Config", "Corrupt", 3, "error") return false end
+    if not okD or type(data) ~= "table" then self:Notify("Config", "Corrupt: " .. name, 3, "error") return false end
     local binds = type(data.keybinds) == "table" and data.keybinds or {}
     local flags = type(data.flags) == "table" and data.flags or {}
     for pass = 1, 2 do
@@ -1238,11 +577,16 @@ function DCUI:LoadConfig(name)
             end
         end
     end
-    if type(data.settings) == "table" and data.settings.menuKey and KEYS[data.settings.menuKey] then
-        self.MenuKey = data.settings.menuKey
+    for path, b in pairs(binds) do
+        local base = path:match("^(.*)%.Bind$")
+        local r = base and self.Flags[base]
+        if r and r.bind and type(b) == "table" then
+            if b.key == "None" or KEYS[b.key] then r.bind.key = b.key end
+            if b.mode then r.bind.mode = b.mode end
+        end
     end
-    self:Notify("Config", "Loaded " .. name, 3, "success")
-    return true
+    if type(data.settings) == "table" and data.settings.menuKey then self:SetMenuKey(data.settings.menuKey) end
+    self:Notify("Config", "Loaded " .. name, 3, "success"); return true
 end
 
 function DCUI:ListConfigs()
@@ -1254,140 +598,64 @@ function DCUI:ListConfigs()
             if n and n:sub(1, 1) ~= "_" then out[#out + 1] = n end
         end
     end
-    table.sort(out)
-    return out
+    table.sort(out); return out
 end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Рендер (минимальный, полный — в части 2)
--- ═══════════════════════════════════════════════════════════════════════
-local ctx = { job = nil, mouse = nil, cam = nil, vp = nil, nextCheck = 0 }
-DCUI.HudPos = {}
-local function hudFile() return DCUI.Folder .. "\\hudpos.txt" end
-pcall(makefolder, DCUI.Folder)
-pcall(function()
-    for id, x, y in readfile(hudFile()):gmatch("([^\t\n]+)\t(%-?%d+)\t(%-?%d+)") do
-        DCUI.HudPos[id] = { x = tonumber(x), y = tonumber(y) }
-    end
-end)
-function DCUI.SaveHudPos()
-    local t = {}
-    for id, p in pairs(DCUI.HudPos) do t[#t + 1] = id .. "\t" .. floor(p.x) .. "\t" .. floor(p.y) end
-    pcall(writefile, hudFile(), table.concat(t, "\n"))
+function DCUI:DeleteConfig(name)
+    name = cleanName(name)
+    local ok = pcall(delfile, cfgPath(name))
+    self:Notify("Config", ok and ("Deleted " .. name) or ("Delete failed: " .. name), 3, ok and "success" or "error")
+    return ok
 end
 
-function DCUI.HudPlace(id, x, y, w, h)
-    local p = DCUI.HudPos[id]
-    local vp = ctx.vp
-    if p then
-        x, y = p.x, p.y
-        if vp then x, y = clamp(x, 0, max(0, vp.X - w)), clamp(y, 0, max(0, vp.Y - h)) end
+function DCUI:GetAutoLoad()
+    if self.autoName == nil then
+        local ok, s = pcall(readfile, self.Folder .. "\\_autoload.txt")
+        self.autoName = (ok and type(s) == "string" and s ~= "") and s or false
     end
-    return x, y
+    return self.autoName or nil
 end
 
-local function refreshContext(now)
-    if now >= ctx.nextCheck then
-        ctx.nextCheck = now + 0.25
-        local ok, job = pcall(function() return game.JobId end)
-        if not ok or type(job) ~= "string" or job == "" then
-            ctx.job, ctx.mouse, ctx.cam = nil, nil, nil
-        elseif job ~= ctx.job or not ctx.mouse or not ctx.cam then
-            ctx.job = job
-            local okR, m, c = pcall(function()
-                local plr = Svc("Players").LocalPlayer
-                return plr and plr:GetMouse(), workspace.CurrentCamera
-            end)
-            ctx.mouse = okR and m or nil
-            ctx.cam = okR and c or nil
-        end
-    end
-    return ctx.mouse ~= nil
+function DCUI:SetAutoLoad(name)
+    name = cleanName(name)
+    pcall(makefolder, self.Folder)
+    pcall(writefile, self.Folder .. "\\_autoload.txt", name)
+    self.autoName = name ~= "" and name or false
+    self:Notify("Config", name ~= "" and ("Auto load: " .. name) or "Auto load cleared", 3, "success")
 end
 
--- HUD-цикл (базовая версия, полный UI — в части 2)
-local conn
-conn = RunService.RenderStepped:Connect(function()
-    if DCUI.dead then
-        pcall(function() conn:Disconnect() end)
-        return
-    end
-    local now = tick()
-    beginFrame()
-    local active = refreshContext(now) and isrbxactive()
-    In.active = active
-    if active and ctx.mouse then In.x, In.y = ctx.mouse.X, ctx.mouse.Y end
-    local d = active and ismouse1pressed() or false
-    In.click = d and not In.down; In.down = d
-    local rd = active and ismouse2pressed() or false
-    In.rclick = rd and not In.rdown; In.rdown = rd
-    In.used, In.rused, In.ovClick, In.block = false, false, false, false
-
-    ctx.vp = nil
-    if ctx.cam then
-        local ok, vp = pcall(function() return ctx.cam.ViewportSize end)
-        if ok then ctx.vp = vp end
-    end
-
-    for _, fn in ipairs(DCUI.Huds) do
-        pcall(fn, now)
-    end
-    endFrame()
-    keyLast, keyNow = keyNow, keyLast
-    for k in pairs(keyNow) do keyNow[k] = nil end
-end)
-
--- Cleanup
-function DCUI:Destroy()
-    if self.dead then return end
-    self.dead = true
-    pcall(function() conn:Disconnect() end)
-    for _, list in pairs(Pool) do
-        for _, e in ipairs(list) do pcall(function() e.d:Remove() end) end
-    end
-    if _G.DCUI == self then _G.DCUI = nil end
-end
-_G.__DCUI_CLEANUP = function() DCUI:Destroy() end
-
-print("[DeltaCore V6] core loaded. offsets=" .. tostring(World.ok) .. "  remotes=" .. (REMOTES_ROOT and #REMOTES_ROOT:GetChildren() or 0))
-
--- ═══════════════════════════════════════════════════════════════════════
--- Часть 2/4 — Полный рендер DCUI
--- ═══════════════════════════════════════════════════════════════════════
-
--- ═══════════════════════════════════════════════════════════════════════
--- Feeds (toast-уведомления в правом верхнем углу)
--- ═══════════════════════════════════════════════════════════════════════
-local Feed = {}; Feed.__index = Feed
+---------------------------------------------------------------------------------------------
+-- Feeds
+---------------------------------------------------------------------------------------------
+local Feed = {}
+Feed.__index = Feed
 
 function DCUI:CreateFeed(o)
     o = o or {}
     local f = setmetatable({
         margin = o.margin or 14, y = o.y or 64, name = o.name or "Feed",
-        max = o.max or 8, dur = o.duration or 4,
-        visible = o.visible ~= false, items = {},
+        max = o.max or 8, dur = o.duration or 4, visible = o.visible ~= false, items = {},
     }, Feed)
     self.Feeds[#self.Feeds + 1] = f
     return f
 end
-
 function Feed:Push(text, color)
     table.insert(self.items, 1, { text = tostring(text), c = color, t = tick() })
     while #self.items > self.max do table.remove(self.items) end
     return self
 end
 function Feed:Clear() self.items = {}; return self end
+function DCUI:AddHud(fn) self.Huds[#self.Huds + 1] = fn; return fn end
 function Feed:SetMax(n)
     self.max = max(1, floor(tonumber(n) or self.max))
-    while #self.items > self.max do table.remove(self.items) end
-    return self
+    while #self.items > self.max do table.remove(self.items) end; return self
 end
 function Feed:SetDuration(s) self.dur = max(0.5, tonumber(s) or self.dur); return self end
 function Feed:SetVisible(b) self.visible = b and true or false; return self end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Отрисовка виджетов (Draw.*)
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Row drawing
+---------------------------------------------------------------------------------------------
 local Draw = {}
 
 local function keyText(r, key)
@@ -1424,6 +692,11 @@ function Draw.Toggle(r, x, y, w)
     local hov = hover(x, y, w, h)
     if hov then DCUI.hovNow = r end
     local on = r.value
+    if r.disabled then
+        Box3(x + 1, y + 4 + floor(EX() / 2), 11, 11, T.Border, T.Row, Z.ctl, 0.45)
+        Txt(r.name, x + 19, y + 2, T.Dim, Z.txt, false, 0.6)
+        return
+    end
     Box3(x + 1, y + 4 + floor(EX() / 2), 11, 11, hov and T.Dim or T.Border, on and T.Accent or T.Row, Z.ctl)
     Txt(r.name, x + 19, y + 2, (on or hov) and T.Text or T.Sub, Z.txt)
     if r.bind then
@@ -1448,8 +721,7 @@ function Draw.Slider(r, x, y, w)
         r.vsFor = r.value
         r.vs = string.format(r.fmt, r.value) .. r.suffix .. "/" .. string.format(r.fmt, r.max) .. r.suffix
     end
-    local vs = r.vs
-    Txt(vs, tx + tw / 2, ty + floor((bh - FS + 1) / 2), T.Text, Z.txt, true)
+    Txt(r.vs, tx + tw / 2, ty + floor((bh - FS + 1) / 2), T.Text, Z.txt, true)
     if hov and takeClick() then DCUI.drag = { kind = "slider", row = r } end
 end
 
@@ -1507,8 +779,7 @@ function Draw.Textbox(r, x, y, w)
     Box3(bx, by, bw, 18 + EX(), (hov or foc) and T.Accent or T.Border, hov and T.Hover or T.Row, Z.ctl)
     local s, col
     if foc then
-        s = (r.buf or "") .. ((tick() % 1 < 0.5) and "_" or "")
-        col = T.Text
+        s = (r.buf or "") .. ((tick() % 1 < 0.5) and "_" or ""); col = T.Text
     elseif r.value ~= "" then s, col = r.value, T.Text
     else s, col = r.name, T.Dim end
     Txt(fit(s, bw - 10), bx + 5, by + 2, col, Z.txt)
@@ -1526,8 +797,7 @@ function Draw.Button(r, x, y, w)
 end
 
 function Draw.Label(r, x, y, w)
-    local s = r.name
-    local c
+    local s = r.name; local c
     if r.fn then local ok, v, col = pcall(r.fn); s = ok and tostring(v) or "?"; c = ok and col end
     Txt(fit(s, w - 2), x + 1, y + 1, c or T.Dim, Z.txt)
 end
@@ -1544,16 +814,9 @@ function Draw.Divider(r, x, y, w)
     end
 end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Layout (группы, колонки, окно)
--- ═══════════════════════════════════════════════════════════════════════
-local function rowShown(r)
-    if not r.visible then return false end
-    local p = r.parent
-    if p and (not p.value or not rowShown(p)) then return false end
-    return true
-end
-
+---------------------------------------------------------------------------------------------
+-- Layout
+---------------------------------------------------------------------------------------------
 local function groupHeight(g)
     local s = g.list[g.active]
     local h = HEADER
@@ -1655,7 +918,7 @@ local function drawWindow()
                text = DCUI.Title .. ((DCUI.Subtitle ~= "") and (" " .. DCUI.Subtitle) or ""),
                hint = DCUI.MenuKey .. " to hide" }
         DCUI.titleCache = tc
-    end1
+    end
     Txt(tc.text, x + 6, ty0, T.Text, Z.txt)
     Txt(tc.hint, x + w - 6 - TW(tc.hint), ty0, T.Dim, Z.txt)
 
@@ -1697,9 +960,9 @@ local function drawWindow()
     if ghov and takeClick() then DCUI.drag = { kind = "resize", ox = x + w - In.x, oy = y + h - In.y } end
 end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Overlays (dropdown / color / mode)
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Overlays
+---------------------------------------------------------------------------------------------
 local DD_ITEM, DD_MAX = 17, 10
 local MODES, MODE_W = { "Toggle", "Hold", "Always" }, 70
 local SV_W, SV_H, SV_GX, SV_GY, HUE_W = 150, 100, 25, 17, 14
@@ -1827,7 +1090,6 @@ local function drawColor(o)
     local px, py = overlayRect(o)
     if not px then return end
     Box3(px, py, CP_W, CP_H, T.Accent, T.Panel, Z.ov)
-
     local sx, sy = px + 6, py + 6
     if o.gridH ~= r.h then
         o.gridH, o.grid = r.h, {}
@@ -1851,7 +1113,6 @@ local function drawColor(o)
         In.ovClick = false
         DCUI.drag = { kind = "sv", row = r, x = sx, y = sy, w = SV_W, h = SV_H }
     end
-
     local hx = sx + SV_W + 6
     local sh = SV_H / HUE_N
     Rect(hx - 1, sy - 1, HUE_W + 2, SV_H + 2, T.Outer, Z.ovC)
@@ -1863,7 +1124,6 @@ local function drawColor(o)
         In.ovClick = false
         DCUI.drag = { kind = "hue", row = r, y = sy, h = SV_H }
     end
-
     local by = sy + SV_H + 6
     Box3(sx, by, 24, 14, T.Border, r.value, Z.ovC)
     local hxb, hw = sx + 30, 64
@@ -1878,7 +1138,6 @@ local function drawColor(o)
     end
     local rgb = string.format("%d, %d, %d", floor(r.value.R * 255 + 0.5), floor(r.value.G * 255 + 0.5), floor(r.value.B * 255 + 0.5))
     Txt(rgb, px + CP_W - 6 - TW(rgb), by, T.Dim, Z.ovT)
-
     local cy2 = by + 20
     local bw2 = floor((CP_W - 12 - 4) / 2)
     for i, label in ipairs({ "Copy", "Paste" }) do
@@ -1893,23 +1152,807 @@ local function drawColor(o)
             if i == 1 then DCUI.colorClip = r.value else r:Set(DCUI.colorClip) end
         end
     end
-
     local qy = cy2 + 22
     local qw = floor((CP_W - 12 - (#SWATCHES - 1) * 2) / #SWATCHES)
     for i, c in ipairs(SWATCHES) do
         local qx = sx + (i - 1) * (qw + 2)
         local hv = rawHover(qx, qy, qw, 14)
         Box3(qx, qy, qw, 14, hv and T.Knob or T.Border, c, Z.ovC)
-        if hv and In.ovClick then
-            In.ovClick = false
-            r:Set(c)
+        if hv and In.ovClick then In.ovClick = false; r:Set(c) end
+    end
+end
+
+---------------------------------------------------------------------------------------------
+-- Context (JobId-aware)
+---------------------------------------------------------------------------------------------
+local ctx = { job = nil, mouse = nil, cam = nil, vp = nil, nextCheck = 0 }
+
+pcall(makefolder, DCUI.Folder)
+DCUI.HudPos = {}
+local function hudFile() return DCUI.Folder .. "\\hudpos.txt" end
+pcall(function()
+    for id, x, y in readfile(hudFile()):gmatch("([^\t\n]+)\t(%-?%d+)\t(%-?%d+)") do
+        DCUI.HudPos[id] = { x = tonumber(x), y = tonumber(y) }
+    end
+end)
+function DCUI.SaveHudPos()
+    local t = {}
+    for id, p in pairs(DCUI.HudPos) do t[#t + 1] = id .. "\t" .. floor(p.x) .. "\t" .. floor(p.y) end
+    pcall(writefile, hudFile(), table.concat(t, "\n"))
+end
+
+---------------------------------------------------------------------------------------------
+-- Log (4 ring files)
+---------------------------------------------------------------------------------------------
+DCUI.Log = {}
+do
+    local function ring(file, keep) return { file = file, keep = keep, n = 0, buf = {} } end
+    local function push(r, line) r.n = r.n + 1; r.buf[(r.n - 1) % r.keep + 1] = line end
+    local function save(r, head)
+        local out = head and { head } or {}
+        for i = math.max(1, r.n - r.keep + 1), r.n do out[#out + 1] = r.buf[(i - 1) % r.keep + 1] end
+        pcall(writefile, DCUI.Folder .. "\\" .. r.file, table.concat(out, "\n"))
+    end
+    local function timeOfDay()
+        local ok, date = pcall(os.date, "%H:%M:%S")
+        return ok and date or "?"
+    end
+    local events, steps, guns = ring("crashlog.txt", 80), ring("laststep.txt", 24), nil
+    local lastEvent, repeats, savedAt, dirty = nil, 0, 0, false
+    local traceUntil = 0
+
+    function DCUI.Log.gun(s)
+        if not guns then
+            guns = ring("gunlog.txt", 300)
+            local okR, old = pcall(readfile, DCUI.Folder .. "\\gunlog.txt")
+            if okR and type(old) == "string" then for line in old:gmatch("[^\n]+") do push(guns, line) end end
+            push(guns, "---- DeltaCore loaded ----")
+        end
+        push(guns, string.format("%s %.2f %s", timeOfDay(), os.clock(), s))
+        save(guns)
+    end
+    function DCUI.Log.event(s, quiet)
+        local head = s:match("^%a+")
+        if head == "controller" or head == "near" or head == "gc" or head == "held" or head == "weapon" then DCUI.Log.gun(s) end
+        if s == lastEvent then
+            repeats = repeats + 1
+            events.buf[(events.n - 1) % events.keep + 1] = string.format("%.2f %s x%d", os.clock(), s, repeats)
+        else
+            lastEvent, repeats = s, 1
+            push(events, string.format("%.2f %s", os.clock(), s))
+        end
+        if not quiet then dirty = true end
+    end
+    function DCUI.Log.flush(force)
+        local now = os.clock()
+        if not force and (now - savedAt < 1 or (not dirty and now - savedAt < 10)) then return end
+        savedAt, dirty = now, false
+        save(events, string.format("%s  clock %.2f", timeOfDay(), now))
+    end
+    function DCUI.Log.step(s)
+        if DCUI.StepLog == false then return end
+        push(steps, string.format("%.2f %s", os.clock(), s))
+        if s:sub(-5) == " done" then dirty = true return end
+        save(steps)
+    end
+    function DCUI.Log.traceOpen(why)
+        if not DCUI.TraceLog then return end
+        local now = os.clock()
+        local line = string.format("%.2f == %s\n", now, why)
+        if now >= traceUntil then pcall(writefile, DCUI.Folder .. "\\lasttrace.txt", line)
+        else pcall(appendfile, DCUI.Folder .. "\\lasttrace.txt", line) end
+        traceUntil = now + 2.5
+    end
+    function DCUI.Log.trace(s)
+        if not DCUI.TraceLog then return end
+        local now = os.clock()
+        if now >= traceUntil then return end
+        pcall(appendfile, DCUI.Folder .. "\\lasttrace.txt", string.format("%.2f %s\n", now, s))
+    end
+end
+
+---------------------------------------------------------------------------------------------
+-- Loop wrapper (restart on error)
+---------------------------------------------------------------------------------------------
+DCUI.Loops = {}
+function DCUI.Loop(name, fn, once)
+    local rec = { n = 0, sum = 0, worst = 0, restarts = 0, t0 = 0 }
+    DCUI.Loops[name] = rec
+    task.spawn(function()
+        loopOf[coroutine.running()] = rec
+        while not DCUI.dead do
+            rec.t0 = os.clock()
+            local ok, err = pcall(fn)
+            if once or DCUI.dead then break end
+            rec.restarts = rec.restarts + 1
+            DCUI.Log.event("loop " .. name .. " stopped" .. (ok and "" or ": " .. tostring(err)) .. ", starting it again")
+            task.wait(1)
+        end
+    end)
+end
+
+---------------------------------------------------------------------------------------------
+-- Attr wrapper (serverLeft guard)
+---------------------------------------------------------------------------------------------
+local function Attr(inst, name)
+    if DCUI.serverLeft then return nil end
+    local prof = DCUI.AttrProf
+    if not prof then return inst:GetAttribute(name) end
+    local t = os.clock()
+    local v = inst:GetAttribute(name)
+    local ms = (os.clock() - t) * 1000
+    local p = prof[name]
+    if not p then p = { n = 0, ms = 0, worst = 0 }; prof[name] = p end
+    p.n, p.ms = p.n + 1, p.ms + ms
+    if ms > p.worst then p.worst = ms end
+    return v
+end
+DCUI.Attr = Attr
+
+DCUI.TraceLog = false
+DCUI.WmLog = false
+
+---------------------------------------------------------------------------------------------
+-- Player data cache (PD)
+---------------------------------------------------------------------------------------------
+DCUI.PD = { recs = {}, sig = nil, TTL = 8 }
+function DCUI.PD.listSig()
+    if not DCUI.PlayerSig then return nil end
+    local ok, sig = pcall(DCUI.PlayerSig)
+    if not ok then return nil end
+    return sig
+end
+function DCUI.PD.folder(name)
+    local PD = DCUI.PD
+    local g, now = game.Address, os.clock()
+    if not PD.root or PD.rootGame ~= g or now - PD.rootAt > 5 then
+        PD.root, PD.rootGame, PD.rootAt = Svc("ReplicatedStorage"):FindFirstChild("Players"), g, now
+    end
+    return PD.root and PD.root:FindFirstChild(name) or nil
+end
+function DCUI.PD.get(name)
+    local PD = DCUI.PD
+    local sig = PD.listSig()
+    if sig == false then return nil end
+    if sig ~= PD.sig then PD.recs, PD.sig = {}, sig end
+    local folder = PD.folder(name)
+    if not folder then PD.recs[name] = nil return nil end
+    local addr = folder.Address
+    local now = os.clock()
+    local r = PD.recs[name]
+    if r and sig and r.addr == addr and now - r.at < PD.TTL then
+        r.at = now
+        return r
+    end
+    local st = folder:FindFirstChild("Status")
+    local journey = st and st:FindFirstChild("Journey")
+    local uac = st and st:FindFirstChild("UAC")
+    r = { name = name, addr = addr, at = now, folder = folder, status = st or nil,
+        stats = journey and journey:FindFirstChild("Statistics") or nil,
+        uac = uac or nil, reports = uac and uac:FindFirstChild("Reports") or nil,
+        gv = st and st:FindFirstChild("GameplayVariables") or nil,
+        tags = st and st:FindFirstChild("ChatTags") or nil }
+    PD.recs[name] = (sig and r.stats) and r or nil
+    return r
+end
+function DCUI.PD.inventory(name)
+    if DCUI.PD.listSig() == false then return nil end
+    local folder = DCUI.PD.folder(name)
+    return folder and folder:FindFirstChild("Inventory") or nil
+end
+
+---------------------------------------------------------------------------------------------
+-- ServerPos (all players via LastVerifiedPos attribute)
+---------------------------------------------------------------------------------------------
+DCUI.ServerPos = { by = {}, wantAt = -10, nodes = {}, sig = nil, outSince = {} }
+DCUI.FarOn = true
+function DCUI.ServerPos.get()
+    DCUI.ServerPos.wantAt = os.clock()
+    return DCUI.ServerPos.by
+end
+function DCUI.ServerPos.one(name)
+    local S = DCUI.ServerPos
+    local n = S.nodes[name]
+    if not n then
+        local r = DCUI.PD.get(name)
+        if not (r and r.uac) then return nil end
+        n = { uac = r.uac, gv = r.gv }
+        S.nodes[name] = n
+    end
+    local v = Attr(n.uac, "LastVerifiedPos")
+    if type(v) ~= "table" or type(v.x) ~= "number" or type(v.y) ~= "number" or type(v.z) ~= "number"
+        or v.x ~= v.x or v.y ~= v.y or v.z ~= v.z then return nil end
+    local now = os.clock()
+    if not n.outAt or now - n.outAt >= 5 then
+        n.outAt = now
+        local dead = n.gv and Attr(n.gv, "DeadState")
+        local was = n.out
+        n.out = (n.gv ~= nil and Attr(n.gv, "Spawned") == false) or (type(dead) == "string" and dead ~= "")
+        if not n.out then S.outSince[name] = nil
+        elseif was == false then S.outSince[name] = now
+        elseif S.outSince[name] == nil then S.outSince[name] = -math.huge end
+    end
+    return { x = v.x, y = v.y, z = v.z, out = n.out, outSince = S.outSince[name] }
+end
+DCUI.Loop("server positions", function()
+    local S = DCUI.ServerPos
+    while not DCUI.dead do
+        if DCUI.Boot or os.clock() - S.wantAt > 3 then
+            if next(S.by) then S.by = {} end
+            Sleep(0.25)
+        else
+            local plist, sig = DCUI.PlayerList()
+            local by = {}
+            if sig ~= false then
+                if not sig or sig ~= S.sig then
+                    S.nodes, S.sig = {}, sig
+                    local here = {}
+                    for _, pl in ipairs(plist) do pcall(function() here[pl.Name] = true end) end
+                    for name in pairs(S.outSince) do if not here[name] then S.outSince[name] = nil end end
+                end
+                local okMe, me = pcall(function() return Svc("Players").LocalPlayer.Name end)
+                for _, pl in ipairs(plist) do
+                    Sleep(0.001)
+                    if DCUI.dead or DCUI.PD.listSig() ~= sig then by = nil break end
+                    pcall(function()
+                        local name = pl.Name
+                        if okMe and name == me then return end
+                        local e = DCUI.ServerPos.one(name)
+                        if e then e.uid, e.far = pl.UserId, pl.Character == nil end
+                        by[name] = e
+                    end)
+                end
+            end
+            if by then S.by = by end
+            Sleep(1)
+        end
+    end
+end)
+
+function DCUI.Http(url)
+    DCUI.Log.event("http " .. tostring(url):sub(1, 90))
+    DCUI.Log.flush(true)
+    local r = game:HttpGet(url)
+    DCUI.Log.event("http done " .. (type(r) == "string" and #r or -1))
+    return r
+end
+
+function DCUI.HudPlace(id, x, y, w, h)
+    local p = DCUI.HudPos[id]
+    local vp = ctx.vp
+    if p then
+        x, y = p.x, p.y
+        if vp then x, y = clamp(x, 0, max(0, vp.X - w)), clamp(y, 0, max(0, vp.Y - h)) end
+    end
+    local d = DCUI.drag
+    if DCUI.Open and (not d or (d.kind == "hud" and d.id == id))
+        and (d or not rawHover(DCUI.X, DCUI.Y, DCUI.W, DCUI.H)) and (d or hover(x, y, w, h)) then
+        local z = Z.tip - 1
+        Rect(x - 2, y - 2, w + 4, 1, T.Accent, z); Rect(x - 2, y + h + 1, w + 4, 1, T.Accent, z)
+        Rect(x - 2, y - 2, 1, h + 4, T.Accent, z); Rect(x + w + 1, y - 2, 1, h + 4, T.Accent, z)
+        if not d and takeClick() then DCUI.drag = { kind = "hud", id = id, ox = In.x - x, oy = In.y - y } end
+    end
+    return x, y
+end
+
+local function refreshContext(now)
+    if now >= ctx.nextCheck then
+        ctx.nextCheck = now + 0.25
+        local ok, job = pcall(function() return game.JobId end)
+        if not ok or type(job) ~= "string" or job == "" then
+            ctx.job, ctx.mouse, ctx.cam = nil, nil, nil
+        elseif job ~= ctx.job or not ctx.mouse or not ctx.cam then
+            ctx.job = job
+            local okR, m, c = pcall(function()
+                local plr = Svc("Players").LocalPlayer
+                return plr and plr:GetMouse(), workspace.CurrentCamera
+            end)
+            ctx.mouse = okR and m or nil
+            ctx.cam = okR and c or nil
+        end
+    end
+    return ctx.mouse ~= nil
+end
+
+local function drawFeeds(now)
+    local vp = ctx.vp
+    if not vp then return end
+    local h = 18 + EX()
+    for fi, f in ipairs(DCUI.Feeds) do
+        local live = 0
+        if f.visible then for _, it in ipairs(f.items) do if now - it.t <= f.dur then live = live + 1 end end end
+        local HW = 200
+        local bh = max(live, 1) * (h + 4) - 4
+        local fx, y = vp.X - f.margin - HW, f.y
+        if f.visible then fx, y = DCUI.HudPlace("feed" .. fi, fx, y, HW, bh) end
+        local right = fx + HW + f.margin
+        if f.visible and live == 0 and DCUI.Open then
+            Box3(fx, y, HW, h, T.Border, T.Bg, Z.note, 0.6)
+            Txt(f.name .. " (drag to move)", fx + 8, y + floor((h - FS) / 2), T.Sub, Z.noteT, false, 0.6)
+        end
+        local i = 1
+        while i <= #f.items do
+            local it = f.items[i]
+            local age = now - it.t
+            if age > f.dur then table.remove(f.items, i)
+            else
+                if f.visible then
+                    local a = min(1, age / 0.15, (f.dur - age) / 0.4)
+                    local w = TW(it.text) + 18
+                    local x = right - f.margin - w + (1 - a) * 20
+                    Box3(x, y, w, h, T.Border, T.Bg, Z.note, a)
+                    Rect(x + w - 3, y + 1, 2, h - 2, it.c or T.Accent, Z.noteC, a)
+                    Txt(it.text, x + 8, y + floor((h - FS) / 2), T.Text, Z.noteT, false, a)
+                    y = y + h + 4
+                end
+                i = i + 1
+            end
         end
     end
 end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Хуки для хуков (цвет темы)
--- ═══════════════════════════════════════════════════════════════════════
+local function drawNotes(now)
+    local vp = ctx.vp
+    if not vp then return end
+    local w, h = 250, 40
+    local y = vp.Y - 14
+    local i = #DCUI.Notes
+    while i >= 1 do
+        local n = DCUI.Notes[i]
+        local age = now - n.t
+        if age > n.dur then table.remove(DCUI.Notes, i)
+        else
+            local a = min(1, age / 0.15, (n.dur - age) / 0.3)
+            local x = vp.X - 14 - w + (1 - a) * 30
+            y = y - h - 8
+            local kc = (n.kind == "error" and T.Err) or (n.kind == "warning" and T.Warn) or (n.kind == "success" and T.Ok) or T.Accent
+            Box3(x, y, w, h, T.Border, T.Bg, Z.note, a)
+            Rect(x + 1, y + 1, 2, h - 2, kc, Z.noteC, a)
+            Txt(fit(n.title, w - 16), x + 9, y + 4, T.Text, Z.noteT, false, a)
+            Txt(fit(n.body, w - 16), x + 9, y + 20, T.Sub, Z.noteT, false, a)
+            Rect(x + 1, y + h - 2, (w - 2) * (1 - age / n.dur), 1, kc, Z.noteC, a)
+        end
+        i = i - 1
+    end
+end
+
+local function drawTooltip(now)
+    local r = DCUI.hovRow
+    if not r or not r.tip or not DCUI.Open or DCUI.drag or DCUI.overlay then return end
+    if now - DCUI.hovT < 0.5 then return end
+    local s = tostring(r.tip)
+    local w = TW(s) + 12
+    local x, y = In.x + 14, In.y + 16
+    local h = 18 + EX()
+    Box3(x, y, w, h, T.Accent, T.Bg, Z.tip)
+    Txt(s, x + w / 2, y + floor((h - FS + 1) / 2), T.Text, Z.tipT, true)
+end
+
+---------------------------------------------------------------------------------------------
+-- Per-frame logic
+---------------------------------------------------------------------------------------------
+local function readInput(now)
+    local active = refreshContext(now) and isrbxactive()
+    In.active = active
+    if active then In.x, In.y = ctx.mouse.X, ctx.mouse.Y end
+    local d = active and ismouse1pressed() or false
+    In.click = d and not In.down
+    In.down = d
+    local rd = active and ismouse2pressed() or false
+    In.rclick = rd and not In.rdown
+    In.rdown = rd
+    if d or rd then In.busyAt = os.clock() end
+    if ctx.cam then
+        local okC, cf = pcall(function() return ctx.cam.CFrame end)
+        if okC and cf then
+            local p, lv = cf.Position, cf.LookVector
+            if In.camP and ((p - In.camP).Magnitude > 0.02 or lv:Dot(In.camL) < 0.999999) then In.busyAt = os.clock() end
+            In.camP, In.camL = p, lv
+        end
+    end
+    In.used, In.rused, In.ovClick, In.block = false, false, false, false
+end
+
+function DCUI.Idle(secs)
+    local now = os.clock()
+    if DCUI.Aim and DCUI.Aim.lock then In.busyAt = now end
+    return now - (In.busyAt or 0) >= secs
+end
+
+local function commitFocus()
+    local f = DCUI.focus
+    if f then DCUI.focus = nil; f:Set(f.buf or f.value) end
+end
+
+local function handleKeys(now)
+    if DCUI.capture then
+        local cap = DCUI.capture
+        for _, k in ipairs(KEYLIST) do
+            if kpress(k.vk) then
+                if k.name == "Escape" or k.name == "Backspace" then setBind(cap, "None") else setBind(cap, k.name) end
+                DCUI.capture = nil
+                break
+            end
+        end
+        if In.click and DCUI.capture then DCUI.capture = nil; In.used = true end
+        return
+    end
+    local f = DCUI.focus
+    if f then
+        local shift = kdown(0x10)
+        for _, k in ipairs(TYPEKEYS) do
+            if kpress(k[1]) and #f.buf < 40 then f.buf = f.buf .. (shift and k[3] or k[2]) end
+        end
+        if kdown(0x08) then
+            if kpress(0x08) then f.buf = f.buf:sub(1, -2); f.bsT, f.bsL = now, now
+            elseif now - (f.bsT or now) > 0.4 and now - (f.bsL or 0) > 0.035 then f.buf = f.buf:sub(1, -2); f.bsL = now end
+        end
+        if kpress(0x0D) then commitFocus()
+        elseif kpress(0x1B) then DCUI.focus = nil end
+        if In.click and DCUI.focus and not rawHover(f.bx or 0, f.by or 0, f.bw or 0, 18 + EX()) then commitFocus() end
+        return
+    end
+    local mk = KEYS[DCUI.MenuKey]
+    if mk and kpress(mk) then DCUI:Toggle() end
+    for _, r in ipairs(DCUI.Binds) do
+        if r.kind == "Keybind" then
+            local vk = KEYS[r.value]
+            if not vk then r.active = r.mode == "Always"
+            elseif r.mode == "Toggle" then if kpress(vk) then r.active = not r.active end
+            elseif r.mode == "Always" then r.active = true
+            else r.active = kdown(vk) end
+            if r.onPress and vk and kpress(vk) then pcall(r.onPress) end
+        elseif r.bind then
+            local vk = KEYS[r.bind.key]
+            if r.bind.mode == "Always" then
+                if not r.value then r:Set(true) end
+            elseif vk then
+                if r.bind.mode == "Hold" then
+                    local d = kdown(vk)
+                    if d ~= r.value then r:Set(d) end
+                elseif kpress(vk) then
+                    r:Set(not r.value)
+                end
+            end
+        end
+    end
+end
+
+local function handleDrag()
+    local d = DCUI.drag
+    if not d then return end
+    if not In.down then
+        DCUI.drag = nil
+        if d.kind == "sv" or d.kind == "hue" then fire(d.row) end
+        if d.kind == "hud" then DCUI.SaveHudPos() end
+        return
+    end
+    In.used = true
+    In.block = true
+    if d.kind == "move" then
+        DCUI.X, DCUI.Y = In.x - d.ox, In.y - d.oy
+    elseif d.kind == "resize" then
+        DCUI.W = max(DCUI.MinW, In.x + d.ox - DCUI.X)
+        DCUI.H = max(DCUI.MinH, In.y + d.oy - DCUI.Y)
+    elseif d.kind == "slider" then
+        local r = d.row
+        if r.tw and r.tw > 0 then
+            local v = roundStep(r, r.min + clamp((In.x - r.tx) / r.tw, 0, 1) * (r.max - r.min))
+            if v ~= r.value then r:Set(v) end
+        end
+    elseif d.kind == "scroll" then
+        d.tab.scroll[d.col] = clamp((In.y - d.oy - d.top) / max(1, d.viewH - d.th), 0, 1) * d.max
+    elseif d.kind == "hud" then
+        DCUI.HudPos[d.id] = { x = In.x - d.ox, y = In.y - d.oy }
+    elseif d.kind == "ddscroll" then
+        d.o.off = floor(clamp((In.y - d.ty - d.thh / 2) / max(1, d.th - d.thh), 0, 1) * d.max + 0.5)
+    elseif d.kind == "sv" or d.kind == "hue" then
+        local r = d.row
+        if d.kind == "sv" then
+            r.s = clamp((In.x - d.x) / d.w, 0, 1)
+            r.v = 1 - clamp((In.y - d.y) / d.h, 0, 1)
+        else
+            r.h = clamp((In.y - d.y) / d.h, 0, 0.999)
+        end
+        r.value = HSV(r.h, r.s, r.v)
+        local nowT = tick()
+        if nowT - (r.lastFire or 0) > 0.05 then r.lastFire = nowT; fire(r) end
+    end
+end
+
+local function overlayPre()
+    local o = DCUI.overlay
+    if not o then return end
+    if o.row.drawn and o.row.drawn < DCUI.frame - 1 then DCUI.overlay = nil return end
+    local ox, oy, ow, oh = overlayRect(o)
+    if not ox then return end
+    if rawHover(ox, oy, ow, oh) then
+        In.block = true
+        if In.click and not In.used then In.used = true; In.ovClick = true end
+    elseif In.click and not In.used then
+        In.used = true
+        DCUI.overlay = nil
+    end
+end
+
+local function readViewport() return ctx.cam.ViewportSize end
+
+local function frame(now)
+    if DCUI.ZoomCheck then DCUI.ZoomCheck() end
+    DCUI.frame = DCUI.frame + 1
+    beginFrame()
+    readInput(now)
+    ctx.vp = nil
+    if ctx.cam then
+        local ok, vp = pcall(readViewport)
+        if ok then ctx.vp = vp end
+    end
+    local b = DCUI.Boot
+    if b and DCUI.Outdated then
+        if DCUI.BootDraw then pcall(DCUI.BootDraw, now) end
+        endFrame()
+        return
+    end
+    if b then
+        if not b.ready and now - b.t0 >= 15 then b.ready, b.readyAt, b.failed = true, now, true end
+        if b.ready and not b.featuresAt and now - b.t0 >= 1.9 then
+            pcall(DCUI.PrefetchAvatars)
+            b.featuresAt = tick()
+        end
+        local _, _, finish = DCUI.BootStage(b, now)
+        if not (finish and now - b.t0 >= finish) then
+            if DCUI.BootDraw then pcall(DCUI.BootDraw, now) end
+            endFrame()
+            return
+        end
+        DCUI.Boot, DCUI.BootDraw = nil, nil
+        DCUI:SetOpen(true)
+        DCUI:Notify("DeltaCore", "UI loaded | " .. DCUI.MenuKey .. " toggles the menu", 4, "success")
+    end
+    handleKeys(now)
+    DCUI.hovNow = nil
+    if DCUI.Open then
+        handleDrag()
+        overlayPre()
+        drawWindow()
+        local o = DCUI.overlay
+        if o then
+            if o.kind == "dropdown" then drawDropdown(o)
+            elseif o.kind == "mode" then drawMode(o)
+            else drawColor(o) end
+        end
+    else
+        DCUI.drag = nil
+    end
+    if DCUI.ZoomCheck then DCUI.ZoomCheck() end
+    DCUI.Log.flush()
+    drawFeeds(now)
+    DCUI.Log.trace("huds start")
+    for _, fn in ipairs(DCUI.Huds) do
+        local ok, err = pcall(fn, now)
+        if not ok then warn("[DCUI] hud error: " .. tostring(err)) end
+    end
+    DCUI.Log.trace("huds end")
+    drawNotes(now)
+    if DCUI.hovNow ~= DCUI.hovRow then DCUI.hovRow, DCUI.hovT = DCUI.hovNow, now end
+    drawTooltip(now)
+    endFrame()
+    if DCUI.ZoomCheck then DCUI.ZoomCheck() end
+end
+
+local function postInput()
+    keyLast, keyNow = keyNow, keyLast
+    for k in pairs(keyNow) do keyNow[k] = nil end
+end
+
+---------------------------------------------------------------------------------------------
+-- Render loop + Destroy
+---------------------------------------------------------------------------------------------
+local lastErr = 0
+local FRAME_STEP, lastFrame = 1 / 144, 0
+local conn, removed
+
+local function removeAll()
+    if removed then return end
+    removed = true
+    pcall(function() conn:Disconnect() end)
+    for _, list in pairs(Pool) do
+        for _, e in ipairs(list) do pcall(function() e.d:Remove() end) end
+    end
+    Pool, Used = {}, {}
+end
+
+conn = RunService.RenderStepped:Connect(function()
+    if DCUI.dead then removeAll() return end
+    local now = tick()
+    if now - lastFrame < FRAME_STEP then return end
+    lastFrame = now
+    local ok, err = pcall(frame, now)
+    if not ok then
+        pcall(endFrame)
+        local t = tick()
+        if t - lastErr > 2 then
+            lastErr = t
+            warn("[DCUI] frame error: " .. tostring(err))
+            DCUI.Log.event("frame error: " .. tostring(err))
+        end
+    end
+    postInput()
+end)
+
+DCUI.OnUnload = {}
+
+function DCUI:Destroy()
+    if self.dead then return end
+    _G.__DCUI_NO_RELOAD = not self.serverLeft
+    for _, fn in ipairs(self.OnUnload) do pcall(fn) end
+    self.dead = true
+    if _G.DCUI == self then _G.DCUI = nil end
+    _G.__DCUI_CLEANUP = nil
+    task.spawn(function()
+        Sleep(0.5)
+        removeAll()
+    end)
+end
+_G.__DCUI_CLEANUP = function() DCUI:Destroy() end
+
+---------------------------------------------------------------------------------------------
+-- Reload watchdog
+---------------------------------------------------------------------------------------------
+local RELOAD_FILE = "DeltaCore/DCUI.lua"
+local RELOAD_URL = nil
+function DCUI.QueueReload()
+    if type(queue_on_teleport) ~= "function" then return false end
+    local src = RELOAD_URL and ("game:HttpGet(%q)"):format(RELOAD_URL) or ("readfile(%q)"):format(RELOAD_FILE)
+    local loader = [[
+task.spawn(function()
+    if _G.__DCUI_NO_RELOAD or _G.DCUI or _G.__DCUI_QLOADING then return end
+    _G.__DCUI_QLOADING = true
+    local since
+    while true do
+        local ok, ready = pcall(function()
+            local p = game:GetService("Players").LocalPlayer
+            return game.JobId ~= "" and p ~= nil and p.Character ~= nil and workspace.CurrentCamera ~= nil
+        end)
+        if ok and ready then
+            since = since or tick()
+            if tick() - since >= 3 then break end
+        else
+            since = nil
+        end
+        task.wait(0.5)
+    end
+    if _G.DCUI then _G.__DCUI_QLOADING = nil return end
+    local okL, err = pcall(function() loadstring(]] .. src .. [[)() end)
+    _G.__DCUI_QLOADING = nil
+    if not okL then warn("[DCUI] reload failed: " .. tostring(err)) return end
+    while _G.DCUI or _G.__DCUI_RELOADING or _G.__DCUI_QLOADING do task.wait(1) end
+end)
+]]
+    return pcall(queue_on_teleport, loader)
+end
+_G.__DCUI_NO_RELOAD = nil
+_G.__DCUI_QLOADING = nil
+DCUI.reloadQueued = DCUI.QueueReload()
+
+local function reloadSource()
+    if RELOAD_URL then return DCUI.Http(RELOAD_URL) end
+    return readfile(RELOAD_FILE)
+end
+
+do
+    local function session()
+        local plr = Svc("Players").LocalPlayer
+        return game.JobId, plr and plr.Address
+    end
+    local okS, startJob, startPlr = pcall(session)
+    if okS and type(startJob) == "string" and startJob ~= "" and startPlr then
+        local token = {}
+        _G.__DCUI_WATCH = token
+        task.spawn(function()
+            local leaving, early, leftAt, prevCount = false, false, 0, nil
+            local hist = {}
+            while not DCUI.dead do
+                local ok, job, plr = pcall(session)
+                local okC, count = pcall(function()
+                    local _, n = (DCUI.PlayerSig or function() end)()
+                    if n then return n end
+                    return #Svc("Players"):GetPlayers()
+                end)
+                if okC and prevCount and prevCount >= 3 and count <= 1 then
+                    leaving, early, leftAt = true, true, tick()
+                    DCUI.serverLeft = true
+                    DCUI.Log.event("players gone, unloading early")
+                    DCUI.Log.flush(true)
+                    DCUI:Destroy()
+                    DCUI.Log.event("unloaded")
+                    DCUI.Log.flush(true)
+                    break
+                end
+                if okC then prevCount = count; DCUI.PlayerCount = count end
+                if okC and count >= 2 then
+                    local t = tick()
+                    if #hist == 0 or t - hist[#hist].t >= 1 then
+                        hist[#hist + 1] = { t = t, n = count }
+                        if #hist > 5 then table.remove(hist, 1) end
+                    end
+                    local peak = 0
+                    for _, h in ipairs(hist) do if h.n > peak then peak = h.n end end
+                    if peak >= 8 and count * 2 <= peak then
+                        leaving, early, leftAt = true, true, t
+                        DCUI.Log.event("half the server left (" .. peak .. " to " .. count .. "), unloading early")
+                        DCUI.Log.flush(true)
+                        DCUI:Destroy()
+                        DCUI.Log.event("unloaded")
+                        DCUI.Log.flush(true)
+                        break
+                    end
+                end
+                if not ok or job ~= startJob or plr ~= startPlr then
+                    leaving = true
+                    DCUI.serverLeft = true
+                    DCUI.Log.event("server left")
+                    DCUI.Log.flush(true)
+                    DCUI:Destroy()
+                    DCUI.Log.event("unloaded")
+                    DCUI.Log.flush(true)
+                    break
+                end
+                DCUI.Log.flush()
+                Sleep(0.05)
+            end
+            if not leaving then return end
+
+            _G.__DCUI_RELOADING = true
+            DCUI.Log.event("sleeping through the swap")
+            DCUI.Log.flush(true)
+            local slept = tick()
+            while _G.__DCUI_WATCH == token and tick() - slept < 15 do Sleep(0.5) end
+            DCUI.Log.event("awake")
+            DCUI.Log.flush(true)
+            if _G.DCUI or _G.__DCUI_QLOADING then
+                DCUI.Log.event("queued loader took over; watchdog done")
+                DCUI.Log.flush(true)
+                _G.__DCUI_WATCH, _G.__DCUI_RELOADING = nil, nil
+                return
+            end
+            local readySince
+            while _G.__DCUI_WATCH == token do
+                local okJ, jobNow = pcall(function() return game.JobId end)
+                local swapped = okJ and type(jobNow) == "string" and jobNow ~= ""
+                    and (jobNow ~= startJob or (early and tick() - leftAt >= 20))
+                local ok, ready = pcall(function()
+                    if not swapped then return false end
+                    local p = Svc("Players").LocalPlayer
+                    return p ~= nil and p.Character ~= nil and workspace.CurrentCamera ~= nil
+                end)
+                DCUI.Log.flush()
+                if ok and ready then
+                    if not readySince then DCUI.Log.event("new server ready") end
+                    readySince = readySince or tick()
+                    if tick() - readySince >= 3 then
+                        DCUI.Log.event("reloading")
+                        DCUI.Log.flush(true)
+                        _G.__DCUI_WATCH = nil
+                        local okL, err = pcall(function() loadstring(reloadSource())() end)
+                        _G.__DCUI_RELOADING = nil
+                        if not okL then warn("[DCUI] reload failed: " .. tostring(err)) return end
+                        while _G.DCUI or _G.__DCUI_RELOADING do Sleep(1) end
+                        return
+                    end
+                else
+                    readySince = nil
+                end
+                Sleep(readySince and 0.25 or 1)
+            end
+            _G.__DCUI_RELOADING = nil
+        end)
+    end
+end
+
+---------------------------------------------------------------------------------------------
+-- Theme customisation
+---------------------------------------------------------------------------------------------
 local DEFAULT_T = {}
 for k, v in pairs(T) do DEFAULT_T[k] = v end
 
@@ -1928,6 +1971,10 @@ local PRESETS = {
              Border = RGB(48, 48, 48), Row = RGB(30, 30, 30), Tab = RGB(26, 26, 26), Hover = RGB(44, 44, 44) },
 }
 local PRESET_ORDER = { "Sierra", "Midnight", "Crimson", "Emerald", "Amethyst", "Mono" }
+
+local FONT_IDS = { UI = 0, System = 1, SystemBold = 2, Minecraft = 4, Monospace = 5, Pixel = 7, Fortnite = 8 }
+local FONT_ORDER = { "UI", "ProximaSoftBold", "SystemBold", "Monospace", "Pixel", "Minecraft", "Fortnite" }
+
 local themeRows = {}
 
 function DCUI:ApplyTheme(name)
@@ -1938,61 +1985,32 @@ function DCUI:ApplyTheme(name)
     for key, row in pairs(themeRows) do row:Set(T[key], true) end
     return true
 end
-function DCUI:SetColor(key, c) c = toColor(c); if c and T[key] ~= nil then T[key] = c end end
-local FONT_IDS = { UI = 0, System = 1, SystemBold = 2, Minecraft = 4, Monospace = 5, Pixel = 7, Fortnite = 8 }
+
+function DCUI:SetColor(key, c)
+    c = toColor(c)
+    if c and T[key] ~= nil then T[key] = c end
+end
+
 function DCUI:SetFont(name)
     local id = FONTS[name] or FONT_IDS[name]
     if id then setFontRaw(id, nil) end
 end
+
 function DCUI:SetFontSize(n) setFontRaw(nil, clamp(floor(tonumber(n) or 13), 10, 13)) end
 function DCUI:SetOpacity(a) OPACITY = clamp(tonumber(a) or 1, 0.2, 1) end
 function DCUI:SetTextOutline(b) TEXT_OUTLINE = b and true or false end
 
--- ═══════════════════════════════════════════════════════════════════════
--- ★ ЧАСТЬ 2 — основное окно
--- ═══════════════════════════════════════════════════════════════════════
-local win = DCUI:CreateWindow({ title = "DeltaCore", subtitle = "V6" })
-DCUI:SetOpen(false)
-DCUI.Boot = { t0 = tick(), ready = false }
-
-function DCUI.BootStage(b, now)
-    local e = now - b.t0
-    if e < 0.45 then return "Loading...", 0.2 * e / 0.45 end
-    if DCUI.Outdated then return DCUI.OutdatedMsg[1], 0.4 end
-    local starts = { 0.45, 1.05 }
-    starts[3] = b.ready and max(1.8, b.readyAt - b.t0) or math.huge
-    starts[4] = max(starts[3] + 0.75, b.featuresAt and (b.featuresAt - b.t0) or math.huge)
-    local names = { "Checking Roblox Version...", "Fetching offsets...", "Loading features...",
-        b.failed and "Ready (World overrides unavailable)" or "Ready" }
-    local k = 1
-    while starts[k + 1] and e >= starts[k + 1] do k = k + 1 end
-    return names[k], 0.2 * k + 0.2 * min(1, (e - starts[k]) / 0.3), starts[4] + 0.75
-end
-
-function DCUI.BootDraw(now)
-    local vp = ctx.vp
-    if not vp then return end
-    Rect(0, 0, vp.X, vp.Y, T.Outer, Z.ov, 0.92)
-    local name, prog = DCUI.BootStage(DCUI.Boot, now)
-    Txt("DeltaCore", floor(vp.X / 2), floor(vp.Y / 2), T.Text, Z.ovT, true)
-    local bw, bh = 320, 4
-    local bx, by = floor(vp.X / 2 - bw / 2), floor(vp.Y / 2) + 30
-    Box3(bx, by, bw, bh, T.Border, T.Row, Z.ovT)
-    Rect(bx + 1, by + 1, floor((bw - 2) * (prog or 0)), bh - 2, T.Accent, Z.ovT + 1)
-    Txt(name, floor(vp.X / 2), by + 12, T.Sub, Z.ovT + 1, true)
-end
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ Settings tab
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Built-in Settings tab (add later via AddSettingsTab)
+---------------------------------------------------------------------------------------------
 function Win:AddSettingsTab()
     local tab = self:Tab("Settings")
-
     local ui = tab:Section("Interface", "Left")
-    ui:Keybind("Menu Key", DCUI.MenuKey, function(k) if k ~= "None" then DCUI.MenuKey = k end end,
-        "Opens and closes this menu", "Toggle")
+    DCUI.menuKeyRow = ui:Keybind("Menu Key", DCUI.MenuKey, function(k)
+        if k ~= "None" then DCUI.MenuKey = k
+        elseif DCUI.menuKeyRow then DCUI.menuKeyRow:Set(DCUI.MenuKey, true) end
+    end, "Opens and closes this menu", "Toggle")
     ui:Toggle("Server Browser", true, function(v) DCUI.ServerBrowserOn = v end, "Shows the server list next to the menu")
-    ui:Toggle("Server Browser (Hybrid)", false, function(v) DCUI.HybridRequired = v end, "Server Browser needs hybrid mode")
 
     DCUI.hybrid, DCUI.hybridAt = true, -99
     function DCUI.HybridOn()
@@ -2004,109 +2022,80 @@ function Win:AddSettingsTab()
         end
         return DCUI.hybrid
     end
-
     ui:Label(function()
         if not DCUI.InLobby then return "Server Browser works in the lobby only", T.Dim end
         if DCUI.HybridOn() then return "Hybrid Mode: on", T.Ok end
         return "Hybrid Mode: off, joining disabled", T.Err
     end)
-
     DCUI.ServerBrowserOn = true
     local okP, place = pcall(function() return game.PlaceId end)
     DCUI.InLobby = okP and (place == 119877268660093 or place == 7336302630)
-    if okP and not DCUI.InLobby then
-        pcall(function() writefile("DeltaCore/lastserver.txt", game.JobId) end)
-    end
+    if okP and not DCUI.InLobby then pcall(function() writefile("DeltaCore/lastserver.txt", game.JobId) end) end
 
-    ui:Button("Reset HUD Positions", function() DCUI.HudPos = {}; DCUI.SaveHudPos() end, "Puts every moved HUD panel back where it started")
-    ui:Button("Unload UI", function() DCUI:Destroy() end, "Removes every drawing and stops the render loop")
-
-    -- ═══════════════════════════════════════════════════════════════════
-    -- Server Browser (встроенный)
-    -- ═══════════════════════════════════════════════════════════════════
     ;(function()
         local SB = { list = {}, at = -99, busy = false, page = 0, sel = nil, map = 1, high = true, status = nil, job = nil }
         local MAPS = { "All", "Estonian Border", "City-13", "Metro Tunnels PVE", "Metro Tunnels PVP", "Gun Game" }
         local ROWS = 14
         local C_PREMIUM, C_VETERAN = RGB(255, 200, 60), RGB(190, 130, 255)
-
-        local function safeAttr(k, name)
-            local ok, v = pcall(function() return k:GetAttribute(name) end)
-            return ok and v or nil
-        end
-
         local fixed = {}
         local function readFixed(k, mine)
-            local job = safeAttr(k, "JobId")
+            local job = Attr(k, "JobId")
             if type(job) ~= "string" or job == "" then return false end
-            local mm = safeAttr(k, "MatchmakingType")
+            local mm = Attr(k, "MatchmakingType")
             if not (mm == mine or (mine == 1 and mm == nil)) then return false end
-            local title = safeAttr(k, "ServerName")
-            local f = {
-                title = (type(title) == "string" and title ~= job) and title or nil,
-                job = job, place = safeAttr(k, "PlaceId"), mapId = safeAttr(k, "MapId"),
-                map = safeAttr(k, "MapName") or "?",
-            }
-            task.wait()
-            f.premium = safeAttr(k, "Premium") == true
-            f.veteran = safeAttr(k, "Veteran") == true
-            f.max = tonumber(safeAttr(k, "MaxPlayers")) or 0
-            f.region = safeAttr(k, "ServerLocation") or "?"
+            local title = Attr(k, "ServerName")
+            local f = { title = (type(title) == "string" and title ~= job) and title or nil,
+                job = job, place = Attr(k, "PlaceId"), mapId = Attr(k, "MapId"), map = Attr(k, "MapName") or "?" }
+            Sleep()
+            f.premium = Attr(k, "Premium") == true
+            f.veteran = Attr(k, "Veteran") == true
+            f.max = tonumber(Attr(k, "MaxPlayers")) or 0
+            f.region = Attr(k, "ServerLocation") or "?"
             return f
         end
-
         local function refresh()
             if SB.busy then return end
             SB.busy = true
             task.spawn(function()
                 local list, seen = {}, {}
                 pcall(function()
-                    local RSs = Svc("ReplicatedStorage")
+                    local RS = Svc("ReplicatedStorage")
                     SB.job = game.JobId
-                    local mine = safeAttr(RSs.ServerStatus, "MatchmakingType")
-                    for _, k in ipairs(RSs.Servers:GetChildren()) do
+                    local mine = Attr(RS.ServerStatus, "MatchmakingType")
+                    for _, k in ipairs(RS.Servers:GetChildren()) do
                         local okE, e = pcall(function()
                             local name = k.Name
                             seen[name] = true
                             local f = fixed[name]
                             if f == nil then f = readFixed(k, mine); fixed[name] = f end
                             if not f then return nil end
-                            if safeAttr(k, "NotDisplay") or safeAttr(k, "Rebooting") then return nil end
-                            return setmetatable({
-                                name = name,
-                                players = tonumber(safeAttr(k, "PlayerCount")) or 0,
-                                up = safeAttr(k, "UpTime") or "?",
-                            }, { __index = f })
+                            if Attr(k, "NotDisplay") or Attr(k, "Rebooting") then return nil end
+                            return setmetatable({ name = name,
+                                players = tonumber(Attr(k, "PlayerCount")) or 0,
+                                up = Attr(k, "UpTime") or "?" }, { __index = f })
                         end)
                         if okE and e then list[#list + 1] = e end
-                        task.wait()
+                        Sleep()
                     end
                 end)
                 for name in pairs(fixed) do if not seen[name] then fixed[name] = nil end end
                 SB.list, SB.at, SB.busy = list, os.clock(), false
-                DCUI.Crumb("server list " .. #list)
+                DCUI.Log.event("server list " .. #list)
             end)
         end
-
         local shownKey, shownList = nil, {}
         local function shown()
             local key = tostring(SB.list) .. SB.map .. tostring(SB.high)
             if key == shownKey then return shownList end
             local out, want = {}, MAPS[SB.map]
-            for _, e in ipairs(SB.list) do
-                if want == "All" or e.map == want then out[#out + 1] = e end
-            end
+            for _, e in ipairs(SB.list) do if want == "All" or e.map == want then out[#out + 1] = e end end
             table.sort(out, function(a, b)
-                if a.players ~= b.players then
-                    if SB.high then return a.players > b.players end
-                    return a.players < b.players
-                end
+                if a.players ~= b.players then return SB.high and (a.players > b.players) or (a.players < b.players) end
                 return a.job < b.job
             end)
             shownKey, shownList = key, out
             return out
         end
-
         local function join(e)
             SB.status = "Joining " .. e.map .. "..."
             task.spawn(function()
@@ -2118,14 +2107,12 @@ function Win:AddSettingsTab()
                 SB.status = (ok and res == true) and "Teleporting..." or ("Join failed" .. (ok and "" or ": " .. tostring(res)))
             end)
         end
-
         local function button(label, x, y, w, h)
             local hv = hover(x, y, w, h)
             Box3(x, y, w, h, T.Border, hv and T.Hover or T.Row, Z.row)
             Txt(label, x + w / 2, y + floor((h - FS) / 2), T.Text, Z.txt, true)
             return hv and takeClick()
         end
-
         DCUI:AddHud(function(now)
             if not (DCUI.Open and DCUI.ServerBrowserOn and DCUI.InLobby) or DCUI.Boot then return end
             if not SB.busy and now - SB.at > 30 then refresh() end
@@ -2159,15 +2146,13 @@ function Win:AddSettingsTab()
             local list = shown()
             local count = (SB.busy and "loading... " or "") .. #list .. " servers"
             if x + W - 8 - TW(count) > headEnd + 6 then Txt(count, x + W - 8 - TW(count), y + 8, T.Sub, Z.txt) end
-
             local fy = y + 28
             local rw, pw = TW("Refresh") + 14, TW("Players: High") + 14
             local mw = W - 16 - rw - pw - 12
             if button(fit("Map: " .. MAPS[SB.map], mw - 8), x + 8, fy, mw, 20) then SB.map = SB.map % #MAPS + 1; SB.page = 0 end
             if button(SB.high and "Players: High" or "Players: Low", x + 14 + mw, fy, pw, 20) then SB.high = not SB.high; SB.page = 0 end
             if button("Refresh", x + W - 8 - rw, fy, rw, 20) then refresh() end
-
-            local pages = max(1, math.ceil(#list / ROWS))
+            local pages = math.max(1, math.ceil(#list / ROWS))
             SB.page = clamp(SB.page, 0, pages - 1)
             local ry = fy + 26
             for i = 1, ROWS do
@@ -2189,11 +2174,10 @@ function Win:AddSettingsTab()
                 Txt(fit(tostring(e.up), 80), x + 236, yy + 3, T.Sub, Z.txt)
                 if hv and takeClick() then SB.sel = e; SB.status = nil end
             end
-
             local by = ry + ROWS * rowH + 6
-            if button("-", x + 8, by, 24, 20) then SB.page = max(0, SB.page - 1) end
+            if button("-", x + 8, by, 24, 20) then SB.page = math.max(0, SB.page - 1) end
             Txt((SB.page + 1) .. "/" .. pages, x + 52, by + 3, T.Sub, Z.txt, true)
-            if button("+", x + 72, by, 24, 20) then SB.page = min(pages - 1, SB.page + 1) end
+            if button("+", x + 72, by, 24, 20) then SB.page = math.min(pages - 1, SB.page + 1) end
             local e = SB.sel
             if not DCUI.HybridOn() then
                 Txt(fit("Turn on Matcha's Hybrid Mode to join", W - 112), x + 104, by + 3, T.Dim, Z.txt)
@@ -2203,25 +2187,17 @@ function Win:AddSettingsTab()
                 Txt(e and "You're in this server" or "Pick a server", x + 104, by + 3, T.Dim, Z.txt)
             end
             if SB.status then Txt(fit(SB.status, W - 160), x + 8, by + 26, T.Sub, Z.txt) end
-            local lx = x + W - 8 - TW("P Premium   V Veteran")
-            Txt("P", lx, by + 26, C_PREMIUM, Z.txt)
-            Txt("Premium", lx + TW("P "), by + 26, T.Dim, Z.txt)
-            Txt("V", lx + TW("P Premium   "), by + 26, C_VETERAN, Z.txt)
-            Txt("Veteran", lx + TW("P Premium   V "), by + 26, T.Dim, Z.txt)
         end)
     end)()
+    ui:Button("Reset HUD Positions", function() DCUI.HudPos = {}; DCUI.SaveHudPos() end, "Puts every moved HUD panel back where it started")
+    ui:Button("Unload UI", function() DCUI:Destroy() end, "Removes every drawing and stops the render loop")
 
-    -- ═══════════════════════════════════════════════════════════════════
-    -- Theme
-    -- ═══════════════════════════════════════════════════════════════════
     local theme, colors = tab:MultiSection({ "Theme", "Colors" }, "Right")
     local preset = theme:Dropdown("Preset", { "Sierra" }, PRESET_ORDER, false, function(v)
         if v[1] then DCUI:ApplyTheme(v[1]) end
     end, "Overwrites every colour below")
     preset.loadFirst = true
-    theme:Dropdown("Font", { "UI" }, { "UI", "ProximaSoftBold", "SystemBold", "Monospace", "Pixel", "Minecraft", "Fortnite" }, false, function(v)
-        if v[1] then DCUI:SetFont(v[1]) end
-    end)
+    theme:Dropdown("Font", { "UI" }, FONT_ORDER, false, function(v) if v[1] then DCUI:SetFont(v[1]) end end)
     theme:Slider("Font Size", FS, 1, 11, 13, "px", function(v) DCUI:SetFontSize(v) end)
     theme:Slider("Menu Opacity", 100, 5, 30, 100, "%", function(v) DCUI:SetOpacity(v / 100) end)
     theme:Toggle("Text Outline", true, function(v) DCUI:SetTextOutline(v) end)
@@ -2233,7 +2209,6 @@ function Win:AddSettingsTab()
         DCUI:SetValue("Settings.Theme.Menu Opacity", 100)
         DCUI:SetValue("Settings.Theme.Text Outline", true)
     end)
-
     for _, c in ipairs({
         { "Accent", "Accent" }, { "Background", "Bg" }, { "Frame", "Frame" }, { "Sections", "Panel" },
         { "Borders", "Border" }, { "Controls", "Row" }, { "Text", "Text" }, { "Sub Text", "Sub" },
@@ -2241,10 +2216,6 @@ function Win:AddSettingsTab()
         local key = c[2]
         themeRows[key] = colors:Colorpicker(c[1], T[key], function(col) DCUI:SetColor(key, col) end)
     end
-
-    -- ═══════════════════════════════════════════════════════════════════
-    -- Config
-    -- ═══════════════════════════════════════════════════════════════════
     local cfg = tab:Section("Config", "Right")
     local nameBox = cfg:Textbox("Config Name", "default", function() end, "Name used by Save / Load / Delete")
     nameBox.noSave = true
@@ -2252,246 +2223,1172 @@ function Win:AddSettingsTab()
         if sel[1] then nameBox:Set(sel[1], true) end
     end, "Pick one to fill the name box")
     list.noSave = true
-    local function refresh() list:UpdateChoices(DCUI:ListConfigs()) end
-    cfg:Button("Save", function() DCUI:SaveConfig(nameBox.value); refresh() end)
+    local function refreshL() list:UpdateChoices(DCUI:ListConfigs()) end
+    cfg:Button("Save", function() DCUI:SaveConfig(nameBox.value); refreshL() end)
     cfg:Button("Load", function() DCUI:LoadConfig(nameBox.value) end)
-    cfg:Button("Delete", function()
-        local ok = pcall(function() delfile(DCUI.Folder .. "\\" .. nameBox.value .. ".json") end)
-        refresh()
-    end)
-    cfg:Button("Refresh List", refresh)
+    cfg:Button("Delete", function() DCUI:DeleteConfig(nameBox.value); refreshL() end)
+    cfg:Button("Refresh List", refreshL)
     cfg:Divider("auto load")
-    cfg:Button("Set Auto Load", function()
-        pcall(makefolder, DCUI.Folder)
-        pcall(writefile, DCUI.Folder .. "\\_autoload.txt", nameBox.value)
-        DCUI:Notify("Config", "Auto load: " .. nameBox.value, 3, "success")
-    end, "Loads this config on inject")
-    cfg:Button("Clear Auto Load", function()
-        pcall(writefile, DCUI.Folder .. "\\_autoload.txt", "")
-        DCUI:Notify("Config", "Auto load cleared", 3, "success")
-    end)
-    cfg:Label(function()
-    return "current: " .. (DCUI:GetAutoLoad() or "none")
-end)
-
+    cfg:Button("Set Auto Load", function() DCUI:SetAutoLoad(nameBox.value) end)
+    cfg:Button("Clear Auto Load", function() DCUI:SetAutoLoad("") end)
+    cfg:Label(function() return "current: " .. (DCUI:GetAutoLoad() or "none") end)
     return tab
 end
 
-function DCUI:GetAutoLoad()
-    if self.autoName == nil then
-        local ok, s = pcall(readfile, self.Folder .. "\\_autoload.txt")
-        self.autoName = (ok and type(s) == "string" and s ~= "") and s or false
-    end
-    return self.autoName or nil
+---------------------------------------------------------------------------------------------
+-- Boot + CheckVersion + BootDraw
+---------------------------------------------------------------------------------------------
+local win = DCUI:CreateWindow({ title = "DeltaCore", subtitle = "V5" })
+DCUI:SetOpen(false)
+DCUI.Boot = { t0 = tick(), ready = false }
+
+function DCUI.BootStage(b, now)
+    local e = now - b.t0
+    if e < 0.45 then return "Loading...", 0.2 * e / 0.45 end
+    if DCUI.Outdated then return DCUI.OutdatedMsg[1], 0.4 end
+    local starts = { 0.45, 1.05 }
+    starts[3] = b.ready and math.max(1.8, b.readyAt - b.t0) or math.huge
+    starts[4] = math.max(starts[3] + 0.75, b.featuresAt and (b.featuresAt - b.t0) or math.huge)
+    local names = { "Checking Roblox Version...", "Fetching offsets...", "Loading features...",
+        b.failed and "Ready (World overrides unavailable)" or "Ready" }
+    local k = 1
+    while starts[k + 1] and e >= starts[k + 1] do k = k + 1 end
+    return names[k], 0.2 * k + 0.2 * math.min(1, (e - starts[k]) / 0.3), starts[4] + 0.75
 end
 
--- ═══════════════════════════════════════════════════════════════════════
--- ★ Рендер HUD: Boot + открытие окна
--- ═══════════════════════════════════════════════════════════════════════
--- Переподключаем рендер-цикл с полным DCUI
-conn = RunService.RenderStepped:Connect(function()
-    if DCUI.dead then
-        pcall(function() conn:Disconnect() end)
+DCUI.BootDraw = function(now)
+    local b, vp = DCUI.Boot, ctx.vp
+    if not b or not vp then return end
+    local e = now - b.t0
+    local _, _, finish = DCUI.BootStage(b, now)
+    local out = finish and math.max(0, math.min(1, (finish - e) / 0.4)) or 1
+    local fadeIn = math.min(1, e / 0.8)
+    local bg = RGB(0, 0, 0)
+    Rect(0, 0, vp.X, vp.Y, bg, Z.note - 3, 0.75 * math.min(1, e / 0.3) * out)
+    local cx = math.floor(vp.X / 2)
+    local cy = math.floor(vp.Y / 2)
+    local a = fadeIn * out
+    local stage, p = DCUI.BootStage(b, now)
+    local bf = FONTS.SystemBold or 2
+    Txt("DeltaCore V5", cx, cy - 40, T.Text, Z.noteT, true, 0.95 * a, bf)
+    Txt(stage, cx, cy, T.Text, Z.noteT, true, 0.9 * a, bf)
+    if DCUI.Outdated and stage ~= "Loading..." then
+        Txt(DCUI.OutdatedMsg[2], cx, cy + 18, T.Sub, Z.noteT, true, 0.9 * a, bf)
         return
     end
-    local now = tick()
-    beginFrame()
+    local bw = 200
+    local bx = cx - bw / 2
+    Rect(bx, cy + 24, bw, 3, T.Row, Z.noteC, 0.6 * a)
+    Rect(bx, cy + 24, math.max(1, math.floor(bw * p)), 3, T.Accent, Z.noteT + 3, a)
+end
 
-    -- ввод
-    local active = refreshContext(now) and isrbxactive()
-    In.active = active
-    if active and ctx.mouse then In.x, In.y = ctx.mouse.X, ctx.mouse.Y end
-    local d = active and ismouse1pressed() or false
-    In.click = d and not In.down; In.down = d
-    local rd = active and ismouse2pressed() or false
-    In.rclick = rd and not In.rdown; In.rdown = rd
-    In.used, In.rused, In.ovClick, In.block = false, false, false, false
-
-    ctx.vp = nil
-    if ctx.cam then
-        local ok, vp = pcall(function() return ctx.cam.ViewportSize end)
-        if ok then ctx.vp = vp end
-    end
-
-    -- boot screen
-    local b = DCUI.Boot
-    if b and DCUI.Outdated then
-        if DCUI.BootDraw then pcall(DCUI.BootDraw, now) end
-        endFrame()
-        keyLast, keyNow = keyNow, keyLast
-        for k in pairs(keyNow) do keyNow[k] = nil end
-        return
-    end
-    if b then
-        if not b.ready and now - b.t0 >= 15 then b.ready, b.readyAt, b.failed = true, now, true end
-        local _, _, finish = DCUI.BootStage(b, now)
-        if not (finish and now - b.t0 >= finish) then
-            if DCUI.BootDraw then pcall(DCUI.BootDraw, now) end
-            endFrame()
-            keyLast, keyNow = keyNow, keyLast
-            for k in pairs(keyNow) do keyNow[k] = nil end
-            return
-        end
-        DCUI.Boot, DCUI.BootDraw = nil, nil
-        DCUI:SetOpen(true)
-        DCUI:Notify("DeltaCore", "UI loaded | " .. DCUI.MenuKey .. " toggles", 4, "success")
-    end
-
-    -- key handling
-    if DCUI.capture then
-        local cap = DCUI.capture
-        for _, k in ipairs(KEYLIST) do
-            if kpress(k.vk) then
-                if k.name == "Escape" or k.name == "Backspace" then setBind(cap, "None") else setBind(cap, k.name) end
-                DCUI.capture = nil
-                break
-            end
-        end
-    elseif DCUI.focus then
-        local f = DCUI.focus
-        local shift = kdown(0x10)
-        for _, k in ipairs(TYPEKEYS) do
-            if kpress(k[1]) and #f.buf < 40 then f.buf = f.buf .. (shift and k[3] or k[2]) end
-        end
-        if kpress(0x0D) then
-            local bb = f.buf; DCUI.focus = nil; f:Set(bb or f.value)
-        elseif kpress(0x1B) then
-            DCUI.focus = nil
-        end
-    else
-        local mk = KEYS[DCUI.MenuKey]
-        if mk and kpress(mk) then DCUI:Toggle() end
-        for _, r in ipairs(DCUI.Binds) do
-            if r.kind == "Keybind" then
-                local vk = KEYS[r.value]
-                if not vk then r.active = r.mode == "Always"
-                elseif r.mode == "Toggle" then if kpress(vk) then r.active = not r.active end
-                elseif r.mode == "Always" then r.active = true
-                else r.active = kdown(vk) end
-                if r.onPress and vk and kpress(vk) then pcall(r.onPress) end
-            end
-        end
-    end
-
-    -- drag
-    local dr = DCUI.drag
-    if dr then
-        if not In.down then
-            DCUI.drag = nil
-            if dr.kind == "sv" or dr.kind == "hue" then fire(dr.row) end
-            if dr.kind == "hud" then DCUI.SaveHudPos() end
+DCUI.CheckVersion = true
+if DCUI.CheckVersion then
+    local okV, running = pcall(getrbxversion)
+    local function buildOf(text) return type(text) == "string" and text:match('ClientVersion%s*=%s*"([^"]+)"') or nil end
+    local okC, cached = pcall(readfile, "DeltaCore/offsets.txt")
+    if okV and type(running) == "string" and (okC and buildOf(cached)) ~= running then
+        local okF, got = pcall(function() return DCUI.Http("https://getvexor.fyi/offsets.hpp") end)
+        local fresh = okF and type(got) == "string" and #got >= 500 and buildOf(got) or nil
+        if fresh == running then
+            pcall(writefile, "DeltaCore/offsets.txt", got)
         else
-            In.used, In.block = true, true
-            if dr.kind == "move" then DCUI.X, DCUI.Y = In.x - dr.ox, In.y - dr.oy
-            elseif dr.kind == "resize" then
-                DCUI.W = max(DCUI.MinW, In.x + dr.ox - DCUI.X)
-                DCUI.H = max(DCUI.MinH, In.y + dr.oy - DCUI.Y)
-            elseif dr.kind == "slider" then
-                local r = dr.row
-                if r.tw and r.tw > 0 then
-                    local v = roundStep(r, r.min + clamp((In.x - r.tx) / r.tw, 0, 1) * (r.max - r.min))
-                    if v ~= r.value then r:Set(v) end
+            local okH, raw = pcall(function()
+                return DCUI.Http("https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer")
+            end)
+            local live = okH and type(raw) == "string" and raw:match('"clientVersionUpload"%s*:%s*"([^"]+)"')
+            DCUI.Outdated = true
+            if live and live ~= running then
+                DCUI.OutdatedMsg = { "Outdated Roblox Version Detected", "Please Update" }
+            elseif fresh then
+                DCUI.OutdatedMsg = { "Roblox Has Updated", "DeltaCore Is Not Ready For This Version Yet" }
+            else
+                DCUI.OutdatedMsg = { "Could Not Get Offsets", "Check Your Connection And Reload" }
+            end
+            DCUI.Log.event("version check: running " .. running .. ", offsets for " .. tostring(fresh) .. ", live " .. tostring(live))
+        end
+    end
+end
+if DCUI.Outdated then return end
+
+DCUI.GunGame = select(2, pcall(function() return game.PlaceId end)) == 97143334217269
+do
+    local okA, v = pcall(function()
+        local ammo = Svc("ReplicatedStorage"):FindFirstChild("AmmoTypes"):GetChildren()[1]
+        return Attr(ammo, "MuzzleVelocity")
+    end)
+    DCUI.AttrsOk = okA and v ~= nil
+    if not DCUI.AttrsOk then
+        DCUI.Log.event("attributes unreadable")
+        task.delay(8, function()
+            if not DCUI.dead then
+                DCUI:Notify("Matcha", "Can't read game attributes on this Roblox version: prediction, Fast Bullet, AP Tracers and K/D are off until Matcha updates", 10, "warning")
+            end
+        end)
+    end
+end
+
+---------------------------------------------------------------------------------------------
+-- RAGE TAB
+---------------------------------------------------------------------------------------------
+local rage = win:Tab("Rage")
+do
+    local RUN = { lastFire = 0, lastClick = 0, lastScan = 0 }
+    local rbLastAcq = 0
+    local tbSince = 0
+    local flActive = false
+
+    local sa = rage:Section("Silent Aim", "Left")
+    local saOn = sa:Toggle("Auto Fire", false, nil, "Pulls the trigger when Matcha's Silent Aim has a target"):AddKeybind("MB4", "Hold")
+    local saDelay = sa:Slider("Fire Delay", 30, 5, 5, 500, "ms", nil, "Min ms between shots"):DependsOn(saOn)
+    local saHold = sa:Slider("Hold Duration", 40, 5, 5, 300, "ms", nil, "Mouse held for this long"):DependsOn(saOn)
+    local saFov = sa:Toggle("Show Target", true, nil, "Draw marker on the target"):DependsOn(saOn)
+    local saCol = sa:Colorpicker("Marker Color", RGB(255, 80, 80)):DependsOn(saFov)
+
+    local rb = rage:Section("Ragebot", "Left")
+    local rbOn = rb:Toggle("Auto Fire", false, nil, "Fires when Matcha's Aimbot is locked on a target"):AddKeybind("MB5", "Hold")
+    local rbDelay = rb:Slider("Fire Delay", 60, 5, 5, 500, "ms", nil, "Min ms between shots"):DependsOn(rbOn)
+    local rbHold = rb:Slider("Hold Duration", 60, 5, 5, 300, "ms", nil, "Mouse held for this long (semi-auto)"):DependsOn(rbOn)
+    local rbInstant = rb:Toggle("Instant Fire", false, nil, "First shot fires the instant a target is acquired"):DependsOn(rbOn)
+    local rbFov = rb:Toggle("Show Target", true, nil, "Draw marker on the aimbot target"):DependsOn(rbOn)
+    local rbCol = rb:Colorpicker("Marker Color", RGB(80, 200, 255)):DependsOn(rbFov)
+
+    local tb = rage:Section("Triggerbot", "Left")
+    local tbOn = tb:Toggle("Auto Click", false, nil, "Clicks when Matcha's Triggerbot is on a target"):AddKeybind("MB3", "Hold")
+    local tbDelay = tb:Slider("Click Delay", 0, 5, 0, 500, "ms", nil, "Delay after target appears"):DependsOn(tbOn)
+
+    local fl = rage:Section("Fast Loot", "Right")
+    local flOn = fl:Toggle("Enabled", false, nil, "Clicks Take/Loot/QuickLoot buttons automatically"):AddKeybind("LeftShift", "Hold")
+    local flDelay = fl:Slider("Click Delay", 120, 10, 20, 500, "ms", nil, "Min ms between clicks"):DependsOn(flOn)
+    local flRadius = fl:Slider("Scan Interval", 300, 50, 100, 2000, "ms", nil, "How often to look for loot buttons"):DependsOn(flOn)
+    local flActions = fl:Dropdown("Actions", { "Take", "Loot", "QuickLoot" }, { "Take", "Loot", "QuickLoot", "Interaction", "OpenDoor", "PeekDoor", "WorldInteraction", "InteractableObject" }, true, nil, "Which buttons to click"):DependsOn(flOn)
+
+    local function clickButton(btn, holdMs)
+        if not btn then return false end
+        local okA, active = pcall(isrbxactive)
+        if not okA or not active then return false end
+        local okP, ap = pcall(function() return btn.AbsolutePosition end)
+        local okS, as = pcall(function() return btn.AbsoluteSize end)
+        if not (okP and okS and ap and as) then return false end
+        local cx, cy = math.floor(ap.X + as.X / 2), math.floor(ap.Y + as.Y / 2)
+        if cx < 0 or cy < 0 then return false end
+        pcall(mousemoveabs, cx, cy)
+        task.wait(0.005)
+        pcall(mouse1press)
+        task.wait((holdMs or 40) / 1000)
+        pcall(mouse1release)
+        return true
+    end
+
+    local function findLootButtons()
+        local out = {}
+        local ok, pg = pcall(function()
+            return game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui")
+        end)
+        if not ok or not pg then return out end
+        local main = pg:FindFirstChild("MainGui")
+        if not main then return out end
+        local mf = main:FindFirstChild("MainFrame")
+        if not mf then return out end
+        local iframe = mf:FindFirstChild("InteractionFrame")
+        if not iframe then return out end
+        local list = iframe:FindFirstChild("InteractionList")
+        if not list then return out end
+        local wanted = {}
+        for _, name in ipairs(flActions.value) do wanted[name] = true end
+        for _, child in ipairs(list:GetChildren()) do
+            if wanted[child.Name] then
+                local btn = child:FindFirstChild("TextButton")
+                if btn and btn:IsA("TextButton") then
+                    local okV, vis = pcall(function() return child.Visible end)
+                    if okV and vis then
+                        out[#out + 1] = { frame = child, btn = btn, action = child.Name }
+                    end
                 end
-            elseif dr.kind == "scroll" then
-                dr.tab.scroll[dr.col] = clamp((In.y - dr.oy - dr.top) / max(1, dr.viewH - dr.th), 0, 1) * dr.max
-            elseif dr.kind == "hud" then
-                DCUI.HudPos[dr.id] = { x = In.x - dr.ox, y = In.y - dr.oy }
-            elseif dr.kind == "ddscroll" then
-                dr.o.off = floor(clamp((In.y - dr.ty - dr.thh / 2) / max(1, dr.th - dr.thh), 0, 1) * dr.max + 0.5)
-            elseif dr.kind == "sv" or dr.kind == "hue" then
-                local r = dr.row
-                if dr.kind == "sv" then
-                    r.s = clamp((In.x - dr.x) / dr.w, 0, 1)
-                    r.v = 1 - clamp((In.y - dr.y) / dr.h, 0, 1)
+            end
+        end
+        return out
+    end
+
+    task.spawn(function()
+        while not DCUI.dead do
+            if not DCUI.Boot and flOn.value and flActive and os.clock() >= RUN.lastScan then
+                RUN.lastScan = os.clock() + (flRadius.value / 1000)
+                local buttons = findLootButtons()
+                if #buttons > 0 then
+                    local now = os.clock()
+                    local delay = flDelay.value / 1000
+                    if now - RUN.lastClick >= delay then
+                        if clickButton(buttons[1].btn, 40) then RUN.lastClick = now end
+                    end
+                end
+            end
+            task.wait(0.05)
+        end
+    end)
+
+    local function markerAt(target, color)
+        if not target then return end
+        local part = target
+        if target:IsA("Model") then
+            part = target:FindFirstChild("HumanoidRootPart") or target:FindFirstChild("Head") or target
+        end
+        local ok, pos = pcall(function() return part.Position end)
+        if not ok or not pos then return end
+        local sp, vis = WorldToScreen(pos)
+        if not vis then return end
+        local vp = ctx.vp
+        if not vp then return end
+        Circ(sp.X, sp.Y, 8, color, Z.box, 1, 2)
+        Line(sp.X - 12, sp.Y, sp.X + 12, sp.Y, color, Z.box, 1, 1)
+        Line(sp.X, sp.Y - 12, sp.X, sp.Y + 12, color, Z.box, 1, 1)
+    end
+
+    DCUI:AddHud(function(now)
+        if DCUI.Boot then return end
+
+        local saActive = saOn.value and saOn.bind and saOn.bind.key ~= "None" and saOn:IsActivated()
+        if not saActive and saOn.value and (not saOn.bind or saOn.bind.key == "None") then saActive = true end
+        if saActive then
+            local ok, target = pcall(get_silent_aim_target)
+            if ok and target then
+                if saFov.value then markerAt(target, saCol.value) end
+                local delay = saDelay.value / 1000
+                if now - RUN.lastFire >= delay then
+                    local okA, active = pcall(isrbxactive)
+                    if okA and active then
+                        pcall(mouse1press)
+                        task.delay(saHold.value / 1000, function()
+                            if not DCUI.dead then pcall(mouse1release) end
+                        end)
+                        RUN.lastFire = now
+                    end
+                end
+            end
+        end
+
+        local rbActive = rbOn.value and rbOn.bind and rbOn.bind.key ~= "None" and rbOn:IsActivated()
+        if not rbActive and rbOn.value and (not rbOn.bind or rbOn.bind.key == "None") then rbActive = true end
+        if rbActive then
+            local ok, target = pcall(get_aimbot_target)
+            if ok and target then
+                if rbFov.value then markerAt(target, rbCol.value) end
+                local delay = rbDelay.value / 1000
+                if rbLastAcq == 0 then rbLastAcq = now end
+                local doFire = (now - RUN.lastFire >= delay)
+                if doFire and rbInstant.value and (now - rbLastAcq) < 0.1 then doFire = true end
+                if doFire then
+                    local okA, active = pcall(isrbxactive)
+                    if okA and active then
+                        pcall(mouse1press)
+                        task.delay(rbHold.value / 1000, function()
+                            if not DCUI.dead then pcall(mouse1release) end
+                        end)
+                        RUN.lastFire = now
+                    end
+                end
+            else
+                rbLastAcq = 0
+            end
+        end
+
+        local tbActive = tbOn.value and tbOn.bind and tbOn.bind.key ~= "None" and tbOn:IsActivated()
+        if not tbActive and tbOn.value and (not tbOn.bind or tbOn.bind.key == "None") then tbActive = true end
+        if tbActive then
+            local ok, target = pcall(get_triggerbot_target)
+            if ok and target then
+                if tbSince == 0 then tbSince = now end
+                if now - tbSince >= (tbDelay.value / 1000) then
+                    local okA, active = pcall(isrbxactive)
+                    if okA and active then
+                        pcall(mouse1click)
+                        tbSince = 0
+                    end
+                end
+            else
+                tbSince = 0
+            end
+        end
+
+        flActive = flOn.value and flOn.bind and flOn.bind.key ~= "None" and flOn:IsActivated()
+        if not flActive and flOn.value and (not flOn.bind or flOn.bind.key == "None") then flActive = true end
+    end)
+
+    DCUI.OnUnload[#DCUI.OnUnload + 1] = function() pcall(mouse1release) end
+end
+
+---------------------------------------------------------------------------------------------
+-- COMBAT TAB — Weapon Mods (part 1: toggles + attribute-based mods)
+---------------------------------------------------------------------------------------------
+local combat = win:Tab("Combat")
+do
+local wm = combat:Section("Weapon Mods", "Left")
+wm:Toggle("No Recoil", false, nil, "Less or no camera and gun kick when firing")
+wm:Slider("Recoil Reduction", 100, 1, 0, 100, "%", nil, "100% stops the kick completely")
+    :DependsOn(DCUI.Flags["Combat.Weapon Mods.No Recoil"])
+wm:Toggle("No Kick", false, nil, "Stops the gun's firing animation")
+
+;(function()
+    local cache, want, busy = nil, false, false
+    local FOLDERS = { "RecoilPattern", "RecoilPattern2", "RecoilPatternDisabled" }
+    local function build()
+        cache = {}
+        local rw = Svc("ReplicatedStorage"):FindFirstChild("RangedWeapons")
+        for _, wep in ipairs(rw and rw:GetChildren() or {}) do
+            for _, name in ipairs(FOLDERS) do
+                local f = wep:FindFirstChild(name)
+                for _, p in ipairs(f and f:GetChildren() or {}) do
+                    for _, c in ipairs(p:GetChildren()) do
+                        if c.ClassName == "NumberValue" then cache[#cache + 1] = { c, c.Value } end
+                    end
+                end
+            end
+            Sleep(0.001)
+        end
+    end
+    local function sync()
+        if busy then return end
+        busy = true
+        task.spawn(function()
+            local done = nil
+            while done ~= want and not DCUI.dead do
+                local target = want
+                if target and not cache then pcall(build) end
+                for i, e in ipairs(cache or {}) do
+                    pcall(function() e[1].Value = target and 0 or e[2] end)
+                    if i % 200 == 0 then Sleep(0.001) end
+                end
+                done = target
+            end
+            busy = false
+        end)
+    end
+    wm:Toggle("No Spread", false, function(v) want = v; sync() end, "Every shot of a burst lands where the first one does")
+    DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
+        if DCUI.serverLeft or not cache then return end
+        for _, e in ipairs(cache) do pcall(function() e[1].Value = e[2] end) end
+    end
+end)()
+
+;(function()
+    local SPEED = {
+        ["127x108Tracer"] = 2999, ["12gaAP"] = 1874, ["12gaBuckshot"] = 1274, ["12gaFlechette"] = 1019,
+        ["12gaSlug"] = 1214, ["145x114Tracer"] = 2999, ["338AP"] = 3044, ["338T"] = 2974,
+        ["45AP"] = 1544, ["45Tracer"] = 1394, ["556x45AP"] = 2999, ["556x45Tracer"] = 2798,
+        ["762x25AP"] = 1449, ["762x25Tracer"] = 1379, ["762x39AP"] = 2299, ["762x39Tracer"] = 2144,
+        ["762x51AP"] = 2699, ["762x51Tracer"] = 2459, ["762x54AP"] = 2819, ["762x54Tracer"] = 2654,
+        ["9x18AP"] = 1148, ["9x18Tracer"] = 1075, ["9x18Z"] = 1209, ["9x19AP"] = 1497,
+        ["9x19Tracer"] = 1394, ["9x39AP"] = 1269, ["9x39Z"] = 1349, ["PG7"] = 599, ["S8KO"] = 599,
+    }
+    local DEFAULT = 2799
+    local saved = nil
+    local function set(on)
+        if saved then
+            for _, e in ipairs(saved) do pcall(e[1].SetAttribute, e[1], "MuzzleVelocity", e[2]) end
+            saved = nil
+        end
+        if not on then return end
+        local okF, folder = pcall(function() return Svc("ReplicatedStorage"):FindFirstChild("AmmoTypes") end)
+        if not okF or not folder then DCUI:Notify("Fast Bullet", "No AmmoTypes folder found", 4, "warning") return end
+        saved = {}
+        for _, node in ipairs(folder:GetChildren()) do
+            local okA, v = pcall(Attr, node, "MuzzleVelocity")
+            if okA and type(v) == "number" then
+                saved[#saved + 1] = { node, v }
+                pcall(node.SetAttribute, node, "MuzzleVelocity", SPEED[node.Name] or DEFAULT)
+            end
+        end
+        DCUI.Log.event("fast bullet on " .. #saved)
+    end
+    wm:Toggle("Fast Bullet", false, function(v) pcall(set, v) end, "Bullets travel faster")
+    DCUI.OnUnload[#DCUI.OnUnload + 1] = function() if not DCUI.serverLeft then pcall(set, false) end end
+end)()
+
+wm:Toggle("Instant Recovery", false, nil, "The recoil pattern resets as soon as you stop firing")
+
+;(function()
+    local saved = nil
+    local function set(on)
+        if on then
+            local okF, folder = pcall(function() return Svc("ReplicatedStorage"):FindFirstChild("AmmoTypes") end)
+            if not okF or not folder then DCUI:Notify("AP Tracers", "No AmmoTypes folder found", 4, "warning") return end
+            saved = {}
+            for _, node in ipairs(folder:GetChildren()) do
+                local okN, name = pcall(function() return node.Name end)
+                if okN and name:find("AP", 1, true) then
+                    local okA, v = pcall(Attr, node, "Tracer")
+                    if okA and v ~= nil then
+                        saved[#saved + 1] = { node, v }
+                        pcall(node.SetAttribute, node, "Tracer", true)
+                    end
+                end
+            end
+            DCUI.Log.event("ap tracers on " .. #saved)
+        elseif saved then
+            for _, e in ipairs(saved) do pcall(e[1].SetAttribute, e[1], "Tracer", e[2]) end
+            saved = nil
+        end
+    end
+    wm:Toggle("AP Tracers", false, function(v) pcall(set, v) end, "Makes AP rounds leave tracers")
+    DCUI.OnUnload[#DCUI.OnUnload + 1] = function() if not DCUI.serverLeft then pcall(set, false) end end
+end)()
+
+local iads = wm:Toggle("Instant ADS", false, nil, "Aims in and out almost instantly")
+local noBob = wm:Toggle("No Weapon Bob", false, nil, "Stops the weapon swaying")
+wm:Toggle("No Sway", false, nil, "The gun stays centred on your crosshair")
+local fauto = wm:Toggle("Unlock Firemodes", false, nil, "Semi-auto guns keep firing while you hold the trigger")
+wm:Toggle("Instant Bolt", false, nil, "Bolt-action guns skip the bolt between shots")
+local fr = wm:Toggle("Fire Rate", false, nil, "Fires faster")
+local frMult = wm:Slider("Fire Rate Multiplier", 1.5, 0.1, 1, 3, "x"):DependsOn(fr)
+
+;(function()
+    local FIELDS = {
+        ads = { "AimInSpeed", "AimOutSpeed", "zoomSpeed" },
+        bob = { "swayMult", "WalkSwayModifer", "SprintSwayModifer", "IdleSwayModifier" },
+        rate = { "FireRate" },
+        mode = { "FireModeIndex" },
+        rec = { "RecoilPatternRecoverySpeed" },
+        bolt = { "FireModeIndex" },
+        wall = {}, recoil = {}, sway = {}, kick = {},
+        view = { "weaponOffSet" },
+        shots = { "Bullets" },
+    }
+    local noWall = wm:Toggle("No Tilt", false, nil, "The gun stays put next to walls instead of tilting back")
+    local ctrl = nil
+    local frozen = {}
+    local applied = {}
+    local ctrlSprings = nil
+    local ctrlTracks = nil
+    local ctrlAimPart = nil
+    local ctrlReloading = nil
+    local lpRef = nil
+    local function charAddr()
+        local ok, a = pcall(function()
+            lpRef = lpRef or Svc("Players").LocalPlayer
+            return lpRef.Character.Address
+        end)
+        return ok and a or 0
+    end
+    local function keyAt(addr)
+        local okP, kp = pcall(memory_read, "uintptr", addr + 16)
+        if not okP or not kp or kp == 0 then return nil end
+        local okS, k = pcall(memory_read, "string", kp + 24)
+        return okS and k or nil
+    end
+    DCUI.GunReloading = function()
+        if not ctrl or not ctrlReloading or keyAt(ctrlReloading) ~= "reloading" then return false end
+        local okT, tt = pcall(memory_read, "int", ctrlReloading + 12)
+        local okB, b = pcall(memory_read, "byte", ctrlReloading)
+        return okT and okB and tt == 1 and b ~= 0
+    end
+    DCUI.WeaponDebug = function()
+        local out = { ctrl = ctrl ~= nil, fields = {}, springs = {}, springsNode = ctrlSprings }
+        for name, f in pairs(ctrl or {}) do
+            local okR, cur = pcall(memory_read, "double", f.a)
+            out.fields[name] = { a = f.a, base = f.base, wrote = f.wrote, now = okR and cur or nil, key = keyAt(f.a) }
+        end
+        for kind, list in pairs(frozen) do
+            local held = 0
+            for _, p in ipairs(list or {}) do
+                local okS, sp = pcall(memory_read, "double", p.a + 384)
+                if okS and sp == 0 then held = held + 1 end
+            end
+            out.springs[kind] = { found = #(list or {}), speed0 = held, applied = applied[kind] ~= nil }
+        end
+        return out
+    end
+    DCUI.GunBullets = function()
+        local f = ctrl and ctrl.Bullets
+        if not f or keyAt(f.a) ~= "Bullets" then return nil end
+        local okB, node = pcall(memory_read, "buffer", f.a, 16)
+        if not okB or not node or #node < 16 then return nil end
+        local left, _, tag = string.unpack("<dI4I4", node)
+        if tag ~= 3 then return nil end
+        return left, f.a
+    end
+    DCUI.GunAimPart = function()
+        if not ctrl or not ctrlAimPart or keyAt(ctrlAimPart) ~= "aimPart" then return nil end
+        local okT, tt = pcall(memory_read, "int", ctrlAimPart + 12)
+        if not okT or tt ~= 8 then return nil end
+        local okU, ud = pcall(memory_read, "uintptr", ctrlAimPart)
+        local okI, inst = pcall(memory_read, "uintptr", (okU and ud or 0) + 16)
+        return okU and okI and inst ~= 0 and inst or nil
+    end
+    local FIELD_NAMES = {}
+    for _, list in pairs(FIELDS) do for _, f in ipairs(list) do FIELD_NAMES[f] = true end end
+    local function keyIsString(a)
+        local ok, t = pcall(memory_read, "int", a + 28)
+        return ok and t % 16 == 5
+    end
+    local tagTrusted = false
+    local function slotIs(a, name)
+        return keyAt(a) == name and (not tagTrusted or keyIsString(a))
+    end
+    local function mapController(a0)
+        local found, dist = {}, {}
+        local isCtrl, equipped, springsNode, ours = false, false, nil, false
+        local me = charAddr()
+        local strict, tagged = keyIsString(a0), 0
+        for k = -160, 160 do
+            local a = a0 + k * 32
+            local key = keyAt(a)
+            if key and keyIsString(a) then tagged = tagged + 1 elseif strict then key = nil end
+            if key == "equipping" then isCtrl = true
+            elseif key == "springs" then springsNode = a
+            elseif key == "clientAnimationTracks" then found.__tracks = a
+            elseif key == "aimPart" then found.__aimPart = a
+            elseif key == "reloading" then found.__reloading = a
+            elseif key == "FrameRateSync" then found.__frs = a
+            elseif key == "character" then
+                local okU, ud = pcall(memory_read, "uintptr", a)
+                local okI, inst = pcall(memory_read, "uintptr", (okU and ud or 0) + 16)
+                ours = okU and okI and me ~= 0 and inst == me
+            elseif key == "isEquipped" then
+                local okT, tt = pcall(memory_read, "int", a + 12)
+                local okB, b = pcall(memory_read, "byte", a)
+                equipped = okT and okB and tt == 1 and b ~= 0
+            elseif key and FIELD_NAMES[key] and (not found[key] or math.abs(k) < dist[key]) then
+                found[key], dist[key] = { a = a }, math.abs(k)
+            end
+        end
+        if not strict and tagged > 20 then return nil end
+        if strict and isCtrl then tagTrusted = true end
+        return isCtrl and found or nil, equipped, springsNode, ours
+    end
+    local function tableSize(t)
+        local b = {}
+        for i = 0, 15 do
+            local ok, v = pcall(memory_read, "byte", t + i)
+            b[i] = ok and v or 0
+        end
+        local best
+        for i = 0, 15 do
+            local l = b[i]
+            if l >= 1 and l <= 6 then
+                for j = 0, 15 do
+                    if j ~= i and b[j] == 2 ^ l - 1 and (not best or l > best) then best = l end
+                end
+            end
+        end
+        return best and 2 ^ best
+    end
+    local nodeOff = nil
+    local function nodeArray(t, n)
+        local function valid(arr)
+            if not arr or arr < 0x10000 or arr > 0x7FFFFFFFFFFF then return false end
+            for j = 0, math.min(n, 16) - 1 do
+                local okK, kp = pcall(memory_read, "uintptr", arr + j * 32 + 16)
+                if okK and kp and kp > 0x10000 and kp < 0x7FFFFFFFFFFF then
+                    local okB, tag0 = pcall(memory_read, "byte", kp)
+                    local okC, tag1 = pcall(memory_read, "byte", kp + 1)
+                    if (okB and tag0 == 5) or (okC and tag1 == 5) then return true end
+                end
+            end
+            return false
+        end
+        for _, off in ipairs(nodeOff and { nodeOff } or { 32, 16, 24, 40 }) do
+            local okN, arr = pcall(memory_read, "uintptr", t + off)
+            if okN and valid(arr) then
+                if nodeOff ~= off then nodeOff = off; DCUI.Log.event("table node array at +" .. off) end
+                return arr
+            end
+        end
+        if nodeOff then nodeOff = nil; return nodeArray(t, n) end
+        return nil
+    end
+    local function nodesOf(tblNode)
+        local okT, tt = pcall(memory_read, "int", tblNode + 12)
+        if not okT or tt ~= 6 then return nil end
+        local okP, t = pcall(memory_read, "uintptr", tblNode)
+        if not okP or not t or t < 0x10000 then return nil end
+        local n = tableSize(t)
+        if not n then return nil end
+        local nodes = nodeArray(t, n)
+        if nodes then return nodes, n end
+        return nil
+    end
+    local BOB_SPRINGS = { walkCycle = true, sprintCycle = true, gunSway = true, strafeTilt = true,
+        jumpTilt = true, jumpCameraTilt = true }
+    local SPRING_MODS = {
+        bob = { names = BOB_SPRINGS },
+        wall = { names = { wallTouchTilt = true }, zero = true },
+        recoil = { names = { recoilPos = true, recoilRot = true, cameraRecoil = true }, zero = true },
+        sway = { names = { sway = true }, zero = true },
+    }
+    local noSway = DCUI.Flags["Combat.Weapon Mods.No Sway"]
+    SPRING_MODS.sway.on = function() return noSway.value end
+    local noRecoil = DCUI.Flags["Combat.Weapon Mods.No Recoil"]
+    local recoilPct = DCUI.Flags["Combat.Weapon Mods.Recoil Reduction"]
+    SPRING_MODS.bob.on = function() return noBob.value end
+    SPRING_MODS.wall.on = function() return noWall.value end
+    SPRING_MODS.recoil.on = function() return noRecoil.value and recoilPct.value > 0 end
+    local function findSprings(springsNode, names)
+        local outer, nOuter
+        if springsNode then outer, nOuter = nodesOf(springsNode) end
+        if not outer then DCUI.Log.event("springs: no springs table") return nil end
+        DCUI.Log.flush(true)
+        local list = {}
+        for i = 0, nOuter - 1 do
+            local inner, nInner = nodesOf(outer + i * 32)
+            if inner and not names[keyAt(outer + i * 32) or ""] then inner = nil end
+            if inner then
+                for j = 0, nInner - 1 do
+                    local a = inner + j * 32
+                    if keyAt(a) == "Damping" then
+                        local okR, m = pcall(memory_read, "double", a + 288)
+                        if okR and (m == 5 or m == 15) and keyAt(a + 288) == "Mass"
+                            and keyAt(a + 384) == "Speed" and keyAt(a + 352) == "Position" and keyAt(a + 480) == "Target"
+                            and keyAt(a + 160) == "Velocity" then
+                            local okS, sp = pcall(memory_read, "double", a + 384)
+                            local okF, f = pcall(memory_read, "double", a + 416)
+                            local okD, d = pcall(memory_read, "double", a)
+                            list[#list + 1] = { a = a, orig = (okS and sp and sp > 0) and sp or 4,
+                                force = okF and f or nil, damping = okD and d or nil }
+                        end
+                        break
+                    end
+                end
+            end
+        end
+        DCUI.Log.event("springs frozen " .. #list)
+        return #list > 0 and list or nil
+    end
+    local function freezeSprings(list, zero)
+        for _, p in ipairs(list or {}) do
+            if keyAt(p.a + 384) == "Speed" then
+                pcall(memory_write, "double", p.a + 384, 0)
+                for i = 0, 8, 4 do
+                    local okT, v = pcall(memory_read, "float", p.a + 480 + i)
+                    pcall(memory_write, "float", p.a + 352 + i, (not zero and okT and v) or 0)
+                    pcall(memory_write, "float", p.a + 160 + i, 0)
+                end
+            end
+        end
+    end
+    local function scaleSprings(list, k)
+        for _, p in ipairs(list or {}) do
+            if p.force and p.damping and keyAt(p.a + 416) == "Force" and keyAt(p.a) == "Damping" then
+                pcall(memory_write, "double", p.a + 416, p.force / (k * k))
+                pcall(memory_write, "double", p.a, p.damping / k)
+            end
+        end
+    end
+    local function releaseSprings(list)
+        for _, p in ipairs(list or {}) do
+            local okR, cur = pcall(memory_read, "double", p.a + 384)
+            if okR and cur == 0 and keyAt(p.a + 384) == "Speed" then pcall(memory_write, "double", p.a + 384, p.orig) end
+            if p.force and keyAt(p.a + 416) == "Force" then pcall(memory_write, "double", p.a + 416, p.force) end
+            if p.damping and keyAt(p.a) == "Damping" then pcall(memory_write, "double", p.a, p.damping) end
+        end
+    end
+    local appliedPct = nil
+    local function applySprings(kind)
+        local list = frozen[kind]
+        applied[kind] = list and true or nil
+        if kind == "recoil" then
+            local pct = recoilPct.value
+            appliedPct = pct
+            if pct < 100 then scaleSprings(list, math.max(0.1, 1 - pct / 100)) return end
+        end
+        freezeSprings(list, SPRING_MODS[kind].zero)
+    end
+    local aimKey = nil
+    local seeds = {}
+    local function addSeed(a)
+        local bucket = math.floor(a / 0x8000000)
+        for i, sd in ipairs(seeds) do
+            if math.floor(sd / 0x8000000) == bucket then table.remove(seeds, i) break end
+        end
+        table.insert(seeds, 1, a)
+        if #seeds > 8 then seeds[9] = nil end
+    end
+    local function useController(addrs, how, needEquipped)
+        local best, bestScore, bestSprings, count = nil, -1, nil, 0
+        local tied = {}
+        for _, a in ipairs(addrs) do
+            local okM, map, equipped, sn, ours = pcall(mapController, a)
+            if okM and map then
+                count = count + 1
+                addSeed(a)
+                local score = (ours and 2 or 0) + (equipped and 1 or 0)
+                if score > bestScore then best, bestScore, bestSprings, tied = map, score, sn, {} end
+                if score == bestScore then tied[#tied + 1] = { map = map, sn = sn } end
+            end
+        end
+        if #tied > 1 and bestScore >= 2 then
+            local before = {}
+            for i, c in ipairs(tied) do
+                local okF, v = pcall(memory_read, "double", c.map.__frs or 0)
+                before[i] = okF and v or nil
+            end
+            Sleep(0.05)
+            for i, c in ipairs(tied) do
+                local okF, v = pcall(memory_read, "double", c.map.__frs or 0)
+                if c.map.__frs and okF and before[i] and v ~= before[i] then
+                    best, bestSprings = c.map, c.sn
+                    break
+                end
+            end
+        end
+        if bestScore < 2 or not (best and best.AimInSpeed) then
+            DCUI.Log.event("controller not found by " .. how .. " (" .. #addrs .. " candidates, " .. count .. " controllers)")
+            return nil
+        end
+        if needEquipped and bestScore < 3 then
+            DCUI.Log.event("controller found by " .. how .. " but still equipping; trying again")
+            return nil
+        end
+        ctrlSprings = bestSprings
+        ctrlTracks, best.__tracks = best.__tracks, nil
+        ctrlAimPart, best.__aimPart = best.__aimPart, nil
+        ctrlReloading, best.__reloading = best.__reloading, nil
+        best.__frs = nil
+        for kind, sm in pairs(SPRING_MODS) do
+            frozen[kind] = findSprings(bestSprings, sm.names)
+            if sm.on() then applySprings(kind) end
+        end
+        local aim = best.AimInSpeed.a
+        addSeed(aim)
+        local okK, k = pcall(memory_read, "uintptr", aim + 16)
+        aimKey = okK and k or nil
+        DCUI.Log.event(string.format("controller found by %s (%d controllers, match %d) at %x", how, count, bestScore, aim))
+        return best
+    end
+    local function findController()
+        DCUI.Log.event("gc scan controller AimInSpeed")
+        DCUI.Log.flush(true)
+        local ok, nodes = pcall(getgc, { "AimInSpeed" })
+        if not ok or type(nodes) ~= "table" then return nil end
+        local addrs = {}
+        for _, n in ipairs(nodes) do
+            if n.key == "AimInSpeed" and n.addr and n.type == "number" then addrs[#addrs + 1] = n.addr end
+        end
+        return useController(addrs, "scan")
+    end
+    local NEAR_CHUNK, NEAR_RANGE = 0x100000, 64 * 1024 * 1024
+    local function findNear(needEquipped)
+        if not aimKey or #seeds == 0 then return nil end
+        local pat = string.pack("<I8", aimKey)
+        local reads = 0
+        for _, base in ipairs({ table.unpack(seeds) }) do
+            local hits = {}
+            local lo = base - NEAR_RANGE
+            for start = lo, base + NEAR_RANGE - 1, NEAR_CHUNK do
+                local okR, raw = pcall(memory_read, "buffer", start, NEAR_CHUNK)
+                reads = reads + 1
+                if okR and raw then
+                    local at = 1
+                    while true do
+                        local q = raw:find(pat, at, true)
+                        if not q then break end
+                        local a = start + q - 1 - 16
+                        if a % 16 == 0 then hits[#hits + 1] = a end
+                        at = q + 1
+                    end
+                end
+                if reads % 8 == 0 then Sleep(0.001) end
+            end
+            if #hits > 0 then
+                local found = useController(hits, string.format("near search (%d MB read)", reads), needEquipped)
+                if found then return found end
+            end
+        end
+        DCUI.Log.event("near search: nothing in " .. #seeds .. " areas (" .. reads .. " MB read)")
+        return nil
+    end
+    local function wantValue(name, base)
+        if name == "AimInSpeed" or name == "AimOutSpeed" then return 0.03 end
+        if name == "FireModeIndex" then return 99 end
+        if name == "RecoilPatternRecoverySpeed" then return 0 end
+        if name == "FireRate" then
+            local m = frMult.value
+            return base < 1 and base / m or base * m
+        end
+        return 0
+    end
+    local VIEW_POS, viewBase = 52, {}
+    local function viewRead(ud)
+        local okH, head = pcall(memory_read, "buffer", ud, 16)
+        if not okH or not head or #head < 16 or (head:byte(1) ~= 8 and head:byte(2) ~= 8)
+            or string.unpack("<I4", head, 5) ~= 48 then return nil end
+        local okP, p = pcall(memory_read, "buffer", ud + VIEW_POS, 12)
+        if not okP or not p or #p < 12 then return nil end
+        local x, y, z = string.unpack("<fff", p)
+        if x ~= x or y ~= y or z ~= z or math.abs(x) > 50 or math.abs(y) > 50 or math.abs(z) > 50 then return nil end
+        return { x, y, z }
+    end
+    local function viewSame(a, b)
+        for i = 1, 3 do if math.abs(a[i] - b[i]) > 1e-4 then return false end end
+        return true
+    end
+    local function viewWrite(ud, v)
+        for i = 1, 3 do pcall(memory_write, "float", ud + VIEW_POS + (i - 1) * 4, v[i]) end
+    end
+    local function guardView(f)
+        if not slotIs(f.a, "weaponOffSet") then return false end
+        local okN, node = pcall(memory_read, "buffer", f.a, 16)
+        if not okN or not node or #node < 16 then return true end
+        local ud, _, tag = string.unpack("<I8I4I4", node)
+        local cur = tag == 8 and viewRead(ud)
+        if not cur then return true end
+        local e = viewBase[ud]
+        if not e or not viewSame(cur, e.wrote) then
+            e = { orig = cur }
+            viewBase[ud] = e
+        end
+        local g = DCUI.GunPos
+        local want = { e.orig[1] + g.x.value, e.orig[2] + g.y.value, e.orig[3] + g.z.value }
+        if not viewSame(cur, want) then viewWrite(ud, want) end
+        e.wrote = want
+        return true
+    end
+    local function restoreView()
+        for ud, e in pairs(viewBase) do
+            local cur = viewRead(ud)
+            if cur and viewSame(cur, e.wrote) then viewWrite(ud, e.orig) end
+            viewBase[ud] = nil
+        end
+    end
+    local wake = false
+    DCUI:AddHud(function()
+        local f, g = ctrl and ctrl.weaponOffSet, DCUI.GunPos
+        if not (f and g and g.z and g.on.value) or DCUI.Boot then return end
+        local okN, node = pcall(memory_read, "buffer", f.a, 16)
+        if not okN or not node or #node < 16 then return end
+        local ud, _, tag = string.unpack("<I8I4I4", node)
+        local e = tag == 8 and viewBase[ud]
+        if e and e.wrote then
+            local okP, p = pcall(memory_read, "buffer", ud + VIEW_POS, 12)
+            if okP and p and #p >= 12 then
+                local x, y, z = string.unpack("<fff", p)
+                local w = e.wrote
+                if math.abs(x - w[1]) <= 1e-4 and math.abs(y - w[2]) <= 1e-4 and math.abs(z - w[3]) <= 1e-4
+                    and math.abs(w[1] - e.orig[1] - g.x.value) <= 1e-4 and math.abs(w[2] - e.orig[2] - g.y.value) <= 1e-4
+                    and math.abs(w[3] - e.orig[3] - g.z.value) <= 1e-4 then return end
+            end
+        end
+        if guardView(f) == false then wake = true end
+    end)
+    DCUI.GunPosApply = function()
+        local f, g = ctrl and ctrl.weaponOffSet, DCUI.GunPos
+        if f and g and g.z and g.on.value then guardView(f) end
+    end
+    local function guard(name)
+        local f = ctrl and ctrl[name]
+        if not f then return true end
+        if name == "weaponOffSet" then return guardView(f) end
+        if name == "Bullets" then return slotIs(f.a, name) end
+        if not slotIs(f.a, name) then return false end
+        local okR, cur = pcall(memory_read, "double", f.a)
+        if not okR then return true end
+        if f.wrote == nil or math.abs(cur - f.wrote) > 1e-6 then f.base = cur end
+        local want = wantValue(name, f.base)
+        if math.abs(cur - want) > 1e-6 then pcall(memory_write, "double", f.a, want) end
+        f.wrote = want
+        return true
+    end
+    local function restore(kind, keep)
+        if kind == "view" then restoreView() return end
+        if applied[kind] then releaseSprings(frozen[kind]); applied[kind] = nil end
+        if not ctrl then return end
+        for _, name in ipairs(FIELDS[kind]) do
+            local f = not (keep and keep[name]) and ctrl[name]
+            if f and f.base and f.wrote and keyAt(f.a) == name then
+                local okR, cur = pcall(memory_read, "double", f.a)
+                if okR and math.abs(cur - f.wrote) <= 1e-6 then pcall(memory_write, "double", f.a, f.base) end
+            end
+            if f then f.base, f.wrote = nil, nil end
+        end
+    end
+    DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
+        if not DCUI.serverLeft then
+            restore("ads"); restore("bob"); restore("rate"); restore("mode"); restore("rec")
+            restore("wall"); restore("recoil"); restore("sway"); restore("bolt"); restore("view")
+        end
+    end
+    local heldAddr, heldMode = 0, nil
+    local eqObj, eqAt, eqChar = nil, 0, nil
+    local function held(ch)
+        local okT, item = pcall(function()
+            local now = os.clock()
+            if ch ~= eqChar or now - eqAt > 30 or (not eqObj and now - eqAt > 5) then
+                eqAt, eqChar = now, ch
+                lpRef = lpRef or Svc("Players").LocalPlayer
+                eqObj = Svc("ReplicatedStorage").Players[lpRef.Name].Status.GameplayVariables.EquippedTool
+            end
+            return eqObj.Value
+        end)
+        if not okT then eqObj = nil end
+        local okI, a = pcall(function() return okT and item and item.Address or 0 end)
+        a = okI and a or 0
+        if a ~= heldAddr then
+            heldAddr = a
+            local okA, m = pcall(function() return item and Attr(item, "FireMode") end)
+            heldMode = okA and m or nil
+            DCUI.Log.event("held " .. tostring(heldMode))
+        end
+        return heldAddr, heldMode
+    end
+    local ctrlChar = nil
+    local bootScanned = false
+    local rescanAt = nil
+    local fullScanOnEquip = false
+    local rescanTries = 0
+    local on = { ads = false, bob = false, rate = false, mode = false, rec = false, wall = false, recoil = false, bolt = false, kick = false }
+    local noBolt = DCUI.Flags["Combat.Weapon Mods.Instant Bolt"]
+    local noAnim = DCUI.Flags["Combat.Weapon Mods.No Kick"]
+    local GUN = { Auto = true, Semi = true, ["Bolt Action"] = true, Double = true }
+    local animSeen, animDone = {}, nil
+    local animBolt = false
+    local function boltKept()
+        if not (animBolt and animDone and ctrlTracks) then return false end
+        local okP, t = pcall(memory_read, "uintptr", ctrlTracks)
+        return okP and t == animDone
+    end
+    local function stopFireAnim(mode)
+        if not (ctrlTracks and GUN[mode]) then animSeen = {} return end
+        if mode == "Bolt Action" and not on.bolt then return end
+        if animDone then
+            local okD, cur = pcall(memory_read, "uintptr", ctrlTracks)
+            if okD and cur == animDone then return end
+        end
+        if keyAt(ctrlTracks) ~= "clientAnimationTracks" then return end
+        local okT, tt = pcall(memory_read, "int", ctrlTracks + 12)
+        local okP, t = pcall(memory_read, "uintptr", ctrlTracks)
+        if not (okT and tt == 6 and okP and t and t > 0x10000) then return end
+        local n = tableSize(t)
+        local arr = n and nodeArray(t, n)
+        if not arr then return end
+        local stable = animSeen.t == t and animSeen.arr == arr and animSeen.n == n
+        animSeen = { t = t, arr = arr, n = n }
+        if not stable or animDone == t then return end
+        local use
+        for j = 0, n - 1 do
+            local a = arr + j * 32
+            local k = keyAt(a)
+            if k == "Stab" or k == "UseAlt" then return end
+            if k == "Use" then use = a end
+        end
+        if not use then return end
+        local okV, vt = pcall(memory_read, "int", use + 12)
+        if okV and vt == 8 and keyAt(use) == "Use" then
+            pcall(memory_write, "int", use + 12, 0)
+            DCUI.Log.event("fire anim off")
+        end
+        animDone, animBolt = t, mode == "Bolt Action"
+    end
+    DCUI.Loop("weapon mods", function()
+        while not DCUI.dead do
+          if DCUI.WmLog then DCUI.Log.step("wm pass") end
+          local okPass, errPass = pcall(function()
+            local ch = nil
+            local function curChar() ch = ch or charAddr() return ch end
+            local ha, hm = 0, nil
+            if fauto.value or noBolt.value or noAnim.value or animBolt or rescanAt or fullScanOnEquip then
+                ha, hm = held(curChar())
+            end
+            local bolt = hm == "Bolt Action"
+            local want = { ads = iads.value, bob = noBob.value, rate = fr.value,
+                mode = fauto.value and not bolt, bolt = (noBolt.value or boltKept()) and bolt,
+                rec = irec.value, wall = noWall.value, sway = noSway.value,
+                recoil = SPRING_MODS.recoil.on(), kick = noAnim.value,
+                view = DCUI.GunPos ~= nil and DCUI.GunPos.on.value,
+                shots = DCUI.ShotTracers ~= nil and DCUI.ShotTracers.on ~= nil and DCUI.ShotTracers.on.value }
+            local any, inUse = false, {}
+            for kind, v in pairs(want) do
+                if v then any = true; for _, name in ipairs(FIELDS[kind]) do inUse[name] = true end end
+            end
+            local wasOn = false
+            for _, v in pairs(on) do wasOn = wasOn or v end
+            if ctrl and not DCUI.Boot and (any or wasOn) then
+                local alive = curChar() == ctrlChar
+                if alive then
+                    for kind, v in pairs(want) do
+                        if v then for _, name in ipairs(FIELDS[kind]) do
+                            if not guard(name) then alive = false end
+                        end end
+                    end
+                end
+                if not alive then
+                    ctrl, frozen, applied, appliedPct = nil, {}, {}, nil
+                    animSeen, animDone, animBolt = {}, nil, false
+                    rescanAt, rescanTries, fullScanOnEquip = os.clock() + (curChar() == ctrlChar and 0 or 0.5), 0, false
+                    DCUI.Log.event("controller lost")
+                end
+            end
+            local triedNear = false
+            for kind, v in pairs(want) do
+                if on[kind] and not v then restore(kind, inUse) end
+                if v and not on[kind] and SPRING_MODS[kind] and ctrl and frozen[kind] then applySprings(kind) end
+                if v and not on[kind] and not ctrl and not DCUI.Boot and not rescanAt and not fullScanOnEquip and not triedNear then
+                    triedNear = true
+                    ctrl = findNear()
+                    if ctrl then ctrlChar = charAddr()
+                    else DCUI:Notify("Weapon Mods", "No weapon controller: reload with a gun out", 4, "warning") end
+                end
+                if v and kind == "recoil" and frozen.recoil and appliedPct ~= recoilPct.value then
+                    releaseSprings(frozen.recoil); applySprings("recoil")
+                end
+                on[kind] = v
+            end
+            if ctrl and noAnim.value and not DCUI.Boot then stopFireAnim(hm) end
+            if rescanAt and not ctrl and not DCUI.Boot and os.clock() >= rescanAt then
+                local anyCtrl = noAnim.value or want.ads or want.bob or want.rate or want.mode
+                    or want.bolt or want.rec or want.wall or want.recoil or want.view or want.shots or noBolt.value
+                if not anyCtrl then rescanAt = nil
+                elseif curChar() == 0 or ha == 0 then rescanAt = os.clock() + 0.25
                 else
-                    r.h = clamp((In.y - dr.y) / dr.h, 0, 0.999)
+                    rescanAt = nil
+                    rescanTries = rescanTries + 1
+                    ctrl = findNear(true)
+                    if not ctrl and rescanTries < 15 then rescanAt = os.clock() + 1
+                    elseif not ctrl then fullScanOnEquip = 0 end
+                    ctrlChar = charAddr()
                 end
-                r.value = HSV(r.h, r.s, r.v)
-                local nt = tick()
-                if nt - (r.lastFire or 0) > 0.05 then r.lastFire = nt; fire(r) end
             end
+            if DCUI.Boot and not bootScanned and not ctrl and curChar() ~= 0 then
+                bootScanned = true
+                local a = held(curChar())
+                if a ~= 0 then ctrl = findController(); ctrlChar = curChar() end
+                if not ctrl then fullScanOnEquip = a end
+            elseif fullScanOnEquip and not ctrl and not DCUI.Boot and ha ~= 0 and ha ~= fullScanOnEquip then
+                DCUI:Notify("Weapon Mods", "Finding your weapon (menu pauses ~10 s)", 3)
+                Sleep(0.05)
+                ctrl = findController()
+                ctrlChar = charAddr()
+                if ctrl then fullScanOnEquip = false
+                else
+                    fullScanOnEquip = ha
+                    DCUI:Notify("Weapon Mods", "Weapon not found: trying again on your next weapon switch", 5, "warning")
+                end
+            elseif fullScanOnEquip and ctrl then
+                fullScanOnEquip = false
+            end
+          end)
+          if DCUI.WmLog then DCUI.Log.step("wm done") end
+          if not okPass then DCUI.Log.event("weapon mods error: " .. tostring(errPass):sub(1, 150)) end
+            for _ = 1, 10 do
+                if wake then break end
+                Sleep(0.05)
+            end
+            wake = false
         end
-    end
+    end)
+end)()
 
-    -- overlay pre
-    local o = DCUI.overlay
-    if o then
-        if o.row.drawn and o.row.drawn < DCUI.frame - 1 then DCUI.overlay = nil
+---------------------------------------------------------------------------------------------
+-- HIT LOG
+---------------------------------------------------------------------------------------------
+local hitFeed = DCUI:CreateFeed({ max = 8, duration = 4, visible = false, name = "Hit Log" })
+local hl = combat:Section("Hit Log", "Right")
+local hlOn = hl:Toggle("Enabled", false, function(v) hitFeed:SetVisible(v); DCUI.HitLogOn = v end, "Shows hits as notifications in the top right")
+hl:Slider("Max Lines", 8, 1, 3, 15, nil, function(v) hitFeed:SetMax(v) end):DependsOn(hlOn)
+hl:Slider("Duration", 4, 0.5, 1, 10, "s", function(v) hitFeed:SetDuration(v) end):DependsOn(hlOn)
+local logKills = hl:Toggle("Log Kills", true):DependsOn(hlOn)
+local hsCol = hl:Colorpicker("Headshot Color", RGB(220, 80, 80)):DependsOn(hlOn)
+local bsCol = hl:Colorpicker("Bodyshot Color", RGB(230, 175, 60)):DependsOn(hlOn)
+local kCol = hl:Colorpicker("Kill Color", RGB(235, 235, 235)):DependsOn(hlOn)
+
+local HL = { at = 0, base = nil, watch = {}, pend = {} }
+local function hlCount(old, new)
+    if new == nil or new == old then return 0 end
+    if type(new) == "number" then
+        if old == nil then return new <= 3 and new or 0 end
+        return math.max(new - (tonumber(old) or 0), 0)
+    end
+    return 1
+end
+local function hlPush(kind, n, name, dmg)
+    DCUI.Log.event("hit " .. kind .. " " .. tostring(name))
+    local txt = kind .. (n > 1 and (" x" .. n) or "") .. (name and ("  " .. name) or "")
+        .. (dmg and ("  " .. math.floor(dmg + 0.5) .. " dmg") or "")
+    hitFeed:Push(txt, kind == "Headshot" and hsCol.value or bsCol.value)
+end
+DCUI:AddHud(function(now)
+    if not hlOn.value or DCUI.Boot or now - HL.at < 0.15 then return end
+    HL.at = now
+    local ok, hs, bs = pcall(function()
+        local c = HL.node
+        if not c then
+            local me = Svc("Players").LocalPlayer.Name
+            c = Svc("ReplicatedStorage").Players[me].Status.GameplayVariables.Combat
+            HL.node = c
+        end
+        return Attr(c, "Headshots"), Attr(c, "Bodyshots")
+    end)
+    if not ok then HL.node, HL.base = nil, nil return end
+    local base = HL.base
+    HL.base = { hs, bs }
+    local nH = base and hlCount(base[1], hs) or 0
+    local nB = base and hlCount(base[2], bs) or 0
+
+    local th = DCUI.TargetHud
+    local cur = th and th.cur
+    if cur and not cur.ghost then
+        local w = HL.watch[cur.uid] or { t = cur }
+        w.t, w.untilT = cur, math.max(w.untilT or 0, now + 1)
+        HL.watch[cur.uid] = w
+        HL.aim, HL.aimAt = w, now
+    end
+    local stale = DCUI.TargetsStale()
+    local died = {}
+    local live = {}
+    if th then for _, e in ipairs(th.list) do live[e] = true end end
+    for uid, w in pairs(stale and {} or HL.watch) do
+        if now > w.untilT or not live[w.t] then
+            HL.watch[uid] = nil
         else
-            local ox, oy, ow, oh = overlayRect(o)
-            if ox then
-                if rawHover(ox, oy, ow, oh) then
-                    In.block = true
-                    if In.click and not In.used then In.used = true; In.ovClick = true end
-                elseif In.click and not In.used then
-                    In.used = true
-                    DCUI.overlay = nil
-                end
+            local okH, h = pcall(function()
+                if w.t.dead then return 0 end
+                local hp, _, dead = DCUI.HumRead(w.t.haddr)
+                if hp == nil then return w.t.hum.Health end
+                return dead and 0 or hp
+            end)
+            if okH and type(h) == "number" and h <= 0 then w.t.dead = true end
+            if okH and type(h) == "number" then
+                if w.hp and h < w.hp then w.drop, w.dropAt = (w.drop or 0) + (w.hp - h), now end
+                if w.hp and w.hp > 0 and h <= 0 then died[#died + 1] = w end
+                w.hp = h
             end
         end
     end
-
-    DCUI.frame = DCUI.frame + 1
-
-    -- draw window
-    DCUI.hovNow = nil
-    if DCUI.Open then
-        drawWindow()
-        local ov = DCUI.overlay
-        if ov then
-            if ov.kind == "dropdown" then drawDropdown(ov)
-            elseif ov.kind == "mode" then drawMode(ov)
-            else drawColor(ov) end
+    if nH + nB > 0 then
+        local w = HL.aim and now - HL.aimAt < 1 and HL.aim or nil
+        if w then
+            if w.dropAt and now - w.dropAt > 0.6 then w.drop = nil end
+            w.hitAt, w.untilT = now, now + 3
+        end
+        if nH > 0 then HL.pend[#HL.pend + 1] = { kind = "Headshot", n = nH, w = w, at = now } end
+        if nB > 0 then HL.pend[#HL.pend + 1] = { kind = "Bodyshot", n = nB, w = w, at = now } end
+    end
+    local keep = {}
+    for _, p in ipairs(HL.pend) do
+        local w = p.w
+        if w and w.drop and w.drop > 0 then
+            hlPush(p.kind, p.n, w.t.name, w.drop)
+            w.drop = nil
+        elseif not w or now - p.at > 0.6 then
+            hlPush(p.kind, p.n, w and w.t.name)
+        else
+            keep[#keep + 1] = p
         end
     end
-
-    -- hud'ы
-    for _, fn in ipairs(DCUI.Huds) do
-        local ok, err = pcall(fn, now)
-        if not ok then warn("[DCUI] hud error: " .. tostring(err)) end
+    HL.pend = keep
+    if logKills.value then
+        for _, w in ipairs(died) do
+            if w.hitAt and now - w.hitAt < 3 then
+                hitFeed:Push("Killed  " .. w.t.name, kCol.value)
+                w.hitAt = nil
+            end
+        end
     end
-
-    endFrame()
-    keyLast, keyNow = keyNow, keyLast
-    for k in pairs(keyNow) do keyNow[k] = nil end
 end)
 
-print("[DeltaCore V6] render + settings + server browser loaded")
-
--- ═══════════════════════════════════════════════════════════════════════
--- Часть 3/4 — Aimbot (новая баллистика) + Weapon Mods + Target HUD +
---             Adaptive + Tracers + ShotTracers
--- ═══════════════════════════════════════════════════════════════════════
-
-local aim = win:Tab("Aimbot")
-local am = aim:Section("Aimbot", "Left")
-
-local A = {}
-A.on = am:Toggle("Enable", false, nil, "Hold the key to lock onto the target nearest your crosshair"):AddKeybind("MB2", "Hold")
-A.pred = am:Toggle("Prediction", true, nil, "Leads moving targets and allows for bullet drop")
-A.strafe = am:Toggle("Strafe Aware", true, nil, "Leads strafing targets the way they're moving now, not where they were heading"):DependsOn(A.pred)
-A.target = am:Dropdown("Target Mode", { "Players" }, { "Players", "NPCs", "Both" }, false, nil, "Who the aimbot targets")
-A.mode = am:Dropdown("Aim Mode", { "Head Only" }, { "Head Only", "Body Only", "Adaptive" }, false)
-A.fov = am:Slider("FOV", 120, 1, 10, 600, "px")
-A.smooth = am:Slider("Smoothness", 4, 0.5, 0, 20, nil, nil, "0 = snaps straight on")
-local circle = am:Toggle("Show FOV Circle", true)
-local circleColor = am:Colorpicker("Circle Color", T.Accent):DependsOn(circle)
-local circleThick = am:Slider("Circle Thickness", 1, 1, 1, 3, "px"):DependsOn(circle)
-
-DCUI.Tracers = { on = am:Toggle("Tracers", false, function(v) DCUI.TracersOn = v end, "Draws a line from your screen to players") }
-DCUI.Tracers.who = am:Dropdown("Tracer Targets", { "All" }, { "Targets Only", "All" }, false, nil,
-    "Targets Only = the player nearest your crosshair inside the FOV"):DependsOn(DCUI.Tracers.on)
-DCUI.Tracers.from = am:Dropdown("Tracer From", { "Bottom" }, { "Top", "Middle", "Bottom" }, false):DependsOn(DCUI.Tracers.on)
-DCUI.Tracers.color = am:Colorpicker("Tracer Color", RGB(255, 255, 255)):DependsOn(DCUI.Tracers.on)
-DCUI.Tracers.outline = am:Toggle("Tracer Outline", true):DependsOn(DCUI.Tracers.on)
-DCUI.Tracers.outlineColor = am:Colorpicker("Tracer Outline Color", RGB(0, 0, 0)):DependsOn(DCUI.Tracers.outline)
-
--- ═══════════════════════════════════════════════════════════════════════
--- Target HUD (объявление состояния, заполнение ниже)
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- TARGET HUD
+---------------------------------------------------------------------------------------------
 local TargetHud = { on = false, list = {}, cur = nil, lostAt = 0, cache = {}, avatars = {}, noFile = {} }
 DCUI.TargetHud = TargetHud
-
 function DCUI.TargetsStale()
     local sig = DCUI.PlayerSig and DCUI.PlayerSig()
     if sig ~= nil then
@@ -2505,10 +3402,8 @@ function DCUI.TargetsStale()
     if n and seen and n < seen then TargetHud.rescan = true return true end
     return false
 end
-
 local TH_FIELDS = { "Avatar", "User", "KD", "Play Time", "Dist", "Reports", "Tool", "Health" }
 local TH_KEYS = { User = "user", KD = "kd", ["Play Time"] = "play time", Dist = "dist", Reports = "reports", Tool = "tool" }
-
 local function thSetShow(list)
     local show, rows = {}, {}
     for _, f in ipairs(list) do show[f] = true end
@@ -2526,7 +3421,6 @@ local function thHealth(t)
     t.mhp = mhp
     return hp, mhp
 end
-
 local function thDistance(t, cam)
     if t.ghost then return (t.hpos - cam.Position).Magnitude end
     if t.dead then return t.lastDist or 0 end
@@ -2534,7 +3428,6 @@ local function thDistance(t, cam)
     if pos then t.lastDist = (pos - cam.Position).Magnitude end
     return t.lastDist or 0
 end
-
 local HP_GOOD, HP_MID, HP_LOW = RGB(100, 220, 120), RGB(230, 200, 80), RGB(230, 80, 80)
 
 local AV_DIR = "DeltaCore/avatars"
@@ -2542,14 +3435,13 @@ pcall(makefolder, AV_DIR)
 local function thAvatar(uid) return TargetHud.avatars[uid] end
 local function thAvatarFile(uid) return AV_DIR .. "/" .. uid .. ".dat" end
 function TargetHud.isPng(d) return type(d) == "string" and d:sub(1, 4) == "\137PNG" end
-
 function DCUI.PrefetchAvatars()
     local th = TargetHud
     if not (th.on and th.show and th.show.Avatar) then return end
-    local PlayersS = Svc("Players")
-    local myId = PlayersS.LocalPlayer.UserId
+    local Players = Svc("Players")
+    local myId = Players.LocalPlayer.UserId
     local missing = {}
-    for _, plr in ipairs(PlayersS:GetPlayers()) do
+    for _, plr in ipairs(Players:GetPlayers()) do
         local id = plr.UserId
         if id ~= myId and not th.avatars[id] then
             local okR, data = pcall(readfile, thAvatarFile(id))
@@ -2575,90 +3467,82 @@ function DCUI.PrefetchAvatars()
     end
 end
 
--- ═══════════════════════════════════════════════════════════════════════
--- Target HUD — scan + info
--- ═══════════════════════════════════════════════════════════════════════
-local thParts = {}
-
-DCUI.Loop("target scan", function()
+DCUI.Loop("avatars", function()
+    local urls = {}
     while not DCUI.dead do
-        local list = {}
-        if not DCUI.Boot and (TargetHud.on or DCUI.HitLogOn or DCUI.InvViewOn or DCUI.AimWanted or DCUI.TracersOn) and ctx.cam then
-            local plist, sig = DCUI.PlayerList()
-            local ok = sig ~= false
-            local changed = sig ~= TargetHud.scanSig
-            if changed then DCUI.Crumb("th scan " .. #plist .. " players") end
-            local okMe, myId = pcall(function() return Svc("Players").LocalPlayer.UserId end)
-            if ok and okMe then
-                local found, here = {}, {}
-                for i, plr in ipairs(plist) do
-                    pcall(function()
-                        local uid = plr.UserId
-                        if uid == myId then return end
-                        here[uid] = true
-                        local char = plr.Character
-                        local addr = char and char.Address
-                        local c = thParts[uid]
-                        local now = os.clock()
-                        local okP, par = pcall(function()
-                            if not addr then return nil end
-                            local W = DCUI.World
-                            if W and W.Inst and W.Inst.Parent then return DCUI.Mem.parented(addr) end
-                            return char.Parent
-                        end)
-                        if not (okP and par) then
-                            if c and c.entry then c.entry.dead = true end
-                            thParts[uid] = { addr = addr, at = now }
-                            return
-                        end
-                        if not c or c.addr ~= addr or not addr or (c.entry and c.entry.hpos == false)
-                            or (not c.entry and now - (c.at or 0) >= 2) then
-                            local head = char and char:FindFirstChild("Head")
-                            local hrp = char and char:FindFirstChild("HumanoidRootPart")
-                            local hum = char and char:FindFirstChildOfClass("Humanoid")
-                            c = { addr = addr, at = now, entry = (head and hrp and hum) and {
-                                name = plr.Name, uid = uid, head = head, root = hrp, hum = hum,
-                                haddr = hum.Address } or nil }
-                            thParts[uid] = c
-                        end
-                        if c.entry then found[#found + 1] = c.entry end
-                    end)
-                    if i % 5 == 0 then Sleep() end
+        local th = TargetHud
+        if not DCUI.Boot and th.on and th.show and th.show.Avatar then
+            local clock = os.clock()
+            local function needs(id)
+                local a = th.avatars[id]
+                return not a or (a.retry and clock >= a.retry)
+            end
+            for _, t in ipairs(th.list) do
+                if not th.avatars[t.uid] and not th.noFile[t.uid] then
+                    local okR, data = pcall(readfile, thAvatarFile(t.uid))
+                    if okR and th.isPng(data) then th.avatars[t.uid] = { state = "ok", data = data }
+                    else th.noFile[t.uid] = true end
                 end
-                for uid in pairs(thParts) do if not here[uid] then thParts[uid] = nil end end
-                for uid in pairs(TargetHud.cache) do if not here[uid] then TargetHud.cache[uid] = nil end end
-                list = found
-                TargetHud.scanCount = #plist
-                TargetHud.scanSig = sig
+            end
+            local want, seen = {}, {}
+            if th.cur then want[1] = th.cur.uid; seen[th.cur.uid] = true end
+            for pass = 1, 2 do
+                for _, t in ipairs(th.list) do
+                    if not seen[t.uid] and (pass == 2 or t.near) then
+                        want[#want + 1] = t.uid; seen[t.uid] = true
+                    end
+                end
+            end
+            local uid
+            if DCUI.Idle(1.5) then
+                for _, id in ipairs(want) do if needs(id) then uid = id break end end
+            end
+            if uid then
+                local gotLinks = false
+                if urls[uid] == nil then
+                    gotLinks = true
+                    local missing = {}
+                    for _, id in ipairs(want) do
+                        if needs(id) and urls[id] == nil and #missing < 30 then missing[#missing + 1] = id end
+                    end
+                    local okJ, js = pcall(function()
+                        return DCUI.Http("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds="
+                            .. table.concat(missing, ",") .. "&size=60x60&format=Png&isCircular=false")
+                    end)
+                    if okJ and type(js) == "string" and js:find('"data"', 1, true) then
+                        for id, state, url in js:gmatch('"targetId":(%d+),"state":"(%a+)","imageUrl":"([^"]*)"') do
+                            urls[tonumber(id)] = url ~= "" and url or (state == "Pending" and "pending" or false)
+                        end
+                        for _, id in ipairs(missing) do if urls[id] == nil then urls[id] = false end end
+                    end
+                end
+                local url = urls[uid]
+                local hasLink = url and url ~= "pending"
+                if not (gotLinks and hasLink) then
+                    local okI, img = false, nil
+                    if hasLink then okI, img = pcall(function() return DCUI.Http(url) end) end
+                    if okI and th.isPng(img) then
+                        th.avatars[uid] = { state = "ok", data = img }
+                        pcall(writefile, thAvatarFile(uid), img)
+                    elseif url == "pending" then
+                        urls[uid] = nil
+                        th.avatars[uid] = { state = "fail", retry = os.clock() + 15 }
+                    else
+                        th.avatars[uid] = { state = "fail", retry = url ~= false and os.clock() + 120 or nil }
+                    end
+                end
+                Sleep(0.75)
             end
         end
-        local last = {}
-        for _, t in ipairs(TargetHud.list) do last[t.uid] = t end
-        for _, t in ipairs(list) do
-            local o = last[t.uid]
-            if o and o.hpos then t.hpos, t.near = o.hpos, o.near end
-        end
-        TargetHud.list = list
-        TargetHud.rescan = false
-        for _ = 1, 6 do
-            if TargetHud.rescan or DCUI.dead then break end
-            Sleep(0.05)
-        end
+        Sleep(0.1)
     end
 end)
 
-function DCUI.TracerPoint(t, now)
-    local p = t.hpos
-    if not t.hvel then return p end
-    local age = min(now - t.hposAt, 0.1)
-    p = p + t.hvel * age
-    if t.hslip and age < 0.05 then p = p + t.hslip * (1 - age / 0.05) end
-    return p
-end
-
 local TH_SLOW, TH_KD, TH_TOOL = 600, 60, 1
-local function thStatus(name) local r = DCUI.PD.get(name); return r and r.status end
-
+local function thStatus(name)
+    local r = DCUI.PD.get(name)
+    return r and r.status
+end
 local function thInfo(t, now)
     local c = TargetHud.cache[t.uid]
     if not c then
@@ -2683,7 +3567,7 @@ local function thInfo(t, now)
             if type(tp) == "number" then info.play = string.format("%.1fh", tp / 3600) end
         end)
         pcall(function()
-            info.reports = tostring(Attr(status.UAC.Reports, "1") or 0)
+            info.reports = DCUI.AttrsOk and tostring(Attr(status.UAC.Reports, "1") or 0) or nil
         end)
     end
     if status and kdDue then
@@ -2712,18 +3596,90 @@ local function thInfo(t, now)
     end
     return info
 end
+local thParts = {}
+DCUI.Loop("target scan", function()
+    while not DCUI.dead do
+        local list = {}
+        if not DCUI.Boot and (TargetHud.on or DCUI.HitLogOn or DCUI.InvViewOn or DCUI.AimWanted or DCUI.TracersOn) and ctx.cam then
+            local plist, sig = DCUI.PlayerList()
+            local ok = sig ~= false
+            local okMe, myId = pcall(function() return Svc("Players").LocalPlayer.UserId end)
+            if ok and okMe then
+                local found, here = {}, {}
+                for i, plr in ipairs(plist) do
+                    pcall(function()
+                        local uid = plr.UserId
+                        if uid == myId then return end
+                        here[uid] = true
+                        local char = plr.Character
+                        local addr = char and char.Address
+                        local c = thParts[uid]
+                        local now = os.clock()
+                        local okP, par = pcall(function()
+                            if not addr then return nil end
+                            local W = DCUI.World
+                            if W and W.Inst and W.Inst.Parent then return DCUI.Mem.parented(addr) end
+                            return char.Parent
+                        end)
+                        if not (okP and par) then
+                            if c and c.entry then c.entry.dead = true end
+                            thParts[uid] = { addr = addr, at = now }
+                            return
+                        end
+                        if not c or c.addr ~= addr or not addr or (c.entry and c.entry.hpos == false)
+                            or (not c.entry and now - (c.at or 0) >= 2) then
+                            local head = char and char:FindFirstChild("Head")
+                            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                            local hum = char and char:FindFirstChildOfClass("Humanoid")
+                            c = { addr = addr, at = now, entry = (head and hrp and hum)
+                                and { name = plr.Name, uid = uid, head = head, root = hrp, hum = hum,
+                                    haddr = hum.Address } or nil }
+                            thParts[uid] = c
+                        end
+                        if c.entry then found[#found + 1] = c.entry end
+                    end)
+                    if i % 5 == 0 then Sleep() end
+                end
+                for uid in pairs(thParts) do if not here[uid] then thParts[uid] = nil end end
+                for uid in pairs(TargetHud.cache) do if not here[uid] then TargetHud.cache[uid] = nil end end
+                list = found
+                TargetHud.scanCount = #plist
+                TargetHud.scanSig = sig
+            end
+        end
+        local last = {}
+        for _, t in ipairs(TargetHud.list) do last[t.uid] = t end
+        for _, t in ipairs(list) do
+            local o = last[t.uid]
+            if o and o.hpos then t.hpos, t.near = o.hpos, o.near end
+        end
+        TargetHud.list = list
+        TargetHud.rescan = false
+        for _ = 1, 6 do
+            if TargetHud.rescan or DCUI.dead then break end
+            Sleep(0.05)
+        end
+    end
+end)
 
--- ═══════════════════════════════════════════════════════════════════════
--- Tracers + Target HUD render
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- Target HUD render (ghosts, tracers, HUD card)
+---------------------------------------------------------------------------------------------
+function DCUI.TracerPoint(t, now)
+    local p = t.hpos
+    if not t.hvel then return p end
+    local age = math.min(now - t.hposAt, 0.1)
+    p = p + t.hvel * age
+    if t.hslip and age < 0.05 then p = p + t.hslip * (1 - age / 0.05) end
+    return p
+end
+
 DCUI:AddHud(function(now)
     local th = TargetHud
     local cam, vp = ctx.cam, ctx.vp
     if not (th.on or DCUI.HitLogOn or DCUI.InvViewOn or DCUI.AimWanted or DCUI.TracersOn) or not cam or not vp then return end
     if DCUI.TargetsStale() then return end
     local cx, cy = vp.X / 2, vp.Y / 2
-
-    -- GetPlayerByFOV via am fov slider
     local fovRow = DCUI.Flags["Aimbot.Aimbot.FOV"]
     local radius = fovRow and fovRow.value or 150
     local fresh = now - (th.readAt or 0) >= 1 / 30
@@ -2737,7 +3693,6 @@ DCUI:AddHud(function(now)
     if all then th.allAt = now end
     local near2 = 4 * radius * radius
     local best, bestD = nil, radius * radius
-
     for _, t in ipairs(th.list) do
         local lined = trOn and trNow and ((trAll and t.sp) or t == th.cur)
         if t.hpos == nil or (t.hpos and (all or lined or (fresh and t.near))) then
@@ -2767,8 +3722,6 @@ DCUI:AddHud(function(now)
             if d < bestD then best, bestD = t, d end
         end
     end
-
-    -- ghost players (out of render)
     local far = nil
     if (th.on or trAll) and DCUI.FarOn then
         local by = DCUI.ServerPos.get()
@@ -2779,7 +3732,7 @@ DCUI:AddHud(function(now)
             far = {}
             for name, sp in pairs(by) do
                 if not have[name] and not sp.out then
-                    far[#far + 1] = { name = name, uid = sp.uid, wp = V3(sp.x, sp.y, sp.z) }
+                    far[#far + 1] = { name = name, uid = sp.uid, wp = Vector3.new(sp.x, sp.y, sp.z) }
                 end
             end
             th.far = far
@@ -2806,13 +3759,10 @@ DCUI:AddHud(function(now)
             end
         end
     end
-
     th.onScreen = onScreen
     if best then th.cur, th.lostAt = best, now
     elseif th.cur and now - th.lostAt > 0.4 then th.cur = nil end
     local t = th.cur
-
-    -- Tracers
     if tr and tr.on.value then
         local from = tr.from.value[1]
         local oy = from == "Top" and 0 or from == "Middle" and cy or vp.Y
@@ -2832,7 +3782,6 @@ DCUI:AddHud(function(now)
             end
         end
     end
-
     if not th.on then return end
     if not t then
         if DCUI.Open then
@@ -2843,7 +3792,6 @@ DCUI:AddHud(function(now)
         end
         return
     end
-
     local okI, info = pcall(thInfo, t, now)
     if not okI then info = {} end
     if fresh or th.readUid ~= t.uid then
@@ -2858,7 +3806,6 @@ DCUI:AddHud(function(now)
     local show, rows = th.show, th.rows
     local useAv, useHp = show.Avatar, show.Health
     if #rows == 0 and not useAv and not useHp then return end
-
     local rowH = FS + 4
     local perCol = (#rows > 1) and math.ceil(#rows / 2) or #rows
     local textH = perCol * rowH
@@ -2870,14 +3817,13 @@ DCUI:AddHud(function(now)
     local z = Z.note
     Box3(x, y, w, h, T.Border, T.Bg, z)
     Rect(x, y, w, 1, T.Accent, z + 3)
-
     local ax, ay = x + 8, y + 8
     if useAv then
         local av = thAvatar(t.uid)
         Rect(ax - 1, ay - 1, avS + 2, avS + 2, T.Outer, z + 3)
-        if av and av.state == "ok" then Img(av.data, ax, ay, avS, avS, z + 4) else Rect(ax, ay, avS, avS, T.Row, z + 4) end
+        if av and av.state == "ok" then Img(av.data, ax, ay, avS, avS, z + 4)
+        else Rect(ax, ay, avS, avS, T.Row, z + 4) end
     end
-
     if #rows > 0 then
         local left = useAv and (ax + avS + 10) or ax
         local cols = (#rows > 1) and 2 or 1
@@ -2905,7 +3851,6 @@ DCUI:AddHud(function(now)
             Txt(v, colX + keyW[col] + 8, yy, T.Text, z + 5)
         end
     end
-
     if useHp then
         local bx, bw = x + 8, w - 16
         local by = ay + topH + (topH > 0 and 6 or 0)
@@ -2920,55 +3865,155 @@ DCUI:AddHud(function(now)
     end
 end)
 
--- Target HUD section
-local thSec = aim:Section("Target HUD", "Right")
-local thOn = thSec:Toggle("Enabled", false, function(v)
-    TargetHud.on = v
-    if not v then TargetHud.cur = nil end
-end, "Stat card for the player at your crosshair, above the hotbar")
-thSec:Dropdown("Show", TH_FIELDS, TH_FIELDS, true, thSetShow, "Pick what the card shows"):DependsOn(thOn)
+---------------------------------------------------------------------------------------------
+-- AIMBOT tab + Tracers rows + Shot Tracers config + Aimbot core
+---------------------------------------------------------------------------------------------
+local aim = win:Tab("Aimbot")
+local am = aim:Section("Aimbot", "Left")
+local A = {}
+A.on = am:Toggle("Enable", false, nil, "Hold the key to lock onto the target nearest your crosshair"):AddKeybind("MB2", "Hold")
+A.pred = am:Toggle("Prediction", true, nil, "Leads moving targets and allows for bullet drop")
+A.strafe = am:Toggle("Strafe Aware", true, nil, "Leads strafing targets the way they're moving now, not where they were heading"):DependsOn(A.pred)
+A.target = am:Dropdown("Target Mode", { "Players" }, { "Players", "NPCs", "Both" }, false, nil, "Who the aimbot targets")
+A.mode = am:Dropdown("Aim Mode", { "Head Only" }, { "Head Only", "Body Only", "Adaptive" }, false)
+A.fov = am:Slider("FOV", 120, 1, 10, 600, "px")
+A.smooth = am:Slider("Smoothness", 4, 0.5, 0, 20, nil, nil, "0 = snaps straight on")
+local circle = am:Toggle("Show FOV Circle", true)
+local circleColor = am:Colorpicker("Circle Color", T.Accent):DependsOn(circle)
+local circleThick = am:Slider("Circle Thickness", 1, 1, 1, 3, "px"):DependsOn(circle)
+DCUI.Tracers = { on = am:Toggle("Tracers", false, function(v) DCUI.TracersOn = v end, "Draws a line from your screen to players") }
+DCUI.Tracers.who = am:Dropdown("Tracer Targets", { "All" }, { "Targets Only", "All" }, false, nil,
+    "Targets Only = the player nearest your crosshair inside the FOV"):DependsOn(DCUI.Tracers.on)
+DCUI.Tracers.from = am:Dropdown("Tracer From", { "Bottom" }, { "Top", "Middle", "Bottom" }, false):DependsOn(DCUI.Tracers.on)
+DCUI.Tracers.color = am:Colorpicker("Tracer Color", RGB(255, 255, 255)):DependsOn(DCUI.Tracers.on)
+DCUI.Tracers.outline = am:Toggle("Tracer Outline", true):DependsOn(DCUI.Tracers.on)
+DCUI.Tracers.outlineColor = am:Colorpicker("Tracer Outline Color", RGB(0, 0, 0)):DependsOn(DCUI.Tracers.outline)
 
--- ═══════════════════════════════════════════════════════════════════════
--- Adaptive H/B
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- SHOT TRACERS (aim part via DCUI.GunAimPart; view matrix via VisualEngine)
+---------------------------------------------------------------------------------------------
+DCUI.ShotTracers = { list = {}, reach = 400 }
+function DCUI.ShotTracers.aim()
+    local W = DCUI.World
+    local part = DCUI.GunAimPart and DCUI.GunAimPart()
+    if not (part and W and W.ok and W.Part.Primitive and W.Prim.CFrame and W.Prim.Position) then return nil end
+    local prim = memory_read("uintptr", part + W.Part.Primitive)
+    if not prim or prim == 0 then return nil end
+    local rot, pos = memory_read("buffer", prim + W.Prim.CFrame, 36), memory_read("buffer", prim + W.Prim.Position, 12)
+    if not (rot and pos and #rot == 36 and #pos == 12) then return nil end
+    local m = { string.unpack("<fffffffff", rot) }
+    local look = Vector3.new(-m[3], -m[6], -m[9])
+    local len = look.Magnitude
+    if len ~= len or math.abs(len - 1) > 0.05 then return nil end
+    return Vector3.new(string.unpack("<fff", pos)), look
+end
+function DCUI.ShotTracers.add(now)
+    local T = DCUI.ShotTracers
+    local origin, look = T.aim()
+    if not origin then return end
+    local reach = T.reach
+    for _, e in ipairs(DCUI.TargetHud.list) do
+        if e.hpos then
+            local along = (e.hpos - origin):Dot(look)
+            if along > 2 and along < reach and (origin + look * along - e.hpos).Magnitude < 3 then reach = along end
+        end
+    end
+    if #T.list >= 60 then table.remove(T.list, 1) end
+    T.list[#T.list + 1] = { pts = { origin, origin + look * reach }, at = now }
+end
+function DCUI.ShotTracers.view(vp)
+    local V = DCUI.World and DCUI.World.VE
+    if V and V.Pointer and V.ViewMatrix and getbase then
+        local ve = memory_read("uintptr", getbase() + V.Pointer)
+        local buf = ve and ve ~= 0 and memory_read("buffer", ve + V.ViewMatrix, 64)
+        if buf and #buf == 64 then
+            local m = { string.unpack("<ffffffffffffffff", buf) }
+            local len = math.sqrt(m[13] ^ 2 + m[14] ^ 2 + m[15] ^ 2)
+            if len == len and math.abs(len - 1) < 0.05 then return m end
+        end
+    end
+    local cam = ctx.cam
+    if not cam then return nil end
+    local okC, cf, fov = pcall(function() return cam.CFrame, cam.FieldOfView end)
+    if not okC or not cf or type(fov) ~= "number" then return nil end
+    local e, l = cf.Position, cf.LookVector
+    local ky = 1 / math.tan(math.rad(fov) / 2)
+    local r, u = cf.RightVector * (ky * vp.Y / vp.X), cf.UpVector * ky
+    return { r.X, r.Y, r.Z, -e:Dot(r), u.X, u.Y, u.Z, -e:Dot(u), 0, 0, 0, 0, l.X, l.Y, l.Z, -e:Dot(l) }
+end
+DCUI:AddHud(function(now)
+    local T = DCUI.ShotTracers
+    if not (T.on and T.on.value) then
+        if #T.list > 0 then T.list = {} end
+        T.left, T.node = nil, nil
+        return
+    end
+    local left, node = DCUI.GunBullets()
+    if left and node == T.node and T.left and left < T.left and T.left - left <= 2 then T.add(now) end
+    T.left, T.node = left, node
+    if #T.list == 0 then return end
+    local vp = ctx.vp
+    if not vp then return end
+    local m = T.view(vp)
+    if not m then return end
+    local life = T.time.value
+    local glow, glowCol, thick = T.glow.value, T.glowColor.value, T.thick.value
+    for i = #T.list, 1, -1 do
+        local tr = T.list[i]
+        local age = now - tr.at
+        if age >= life then table.remove(T.list, i)
+        else
+            local a = 1 - age / life
+            for j = 1, #tr.pts - 1 do
+                local p, q = tr.pts[j], tr.pts[j + 1]
+                local pz = m[13] * p.X + m[14] * p.Y + m[15] * p.Z + m[16]
+                local qz = m[13] * q.X + m[14] * q.Y + m[15] * q.Z + m[16]
+                if pz >= 0.2 or qz >= 0.2 then
+                    if pz < 0.2 then p = p + (q - p) * ((0.2 - pz) / (qz - pz)); pz = 0.2
+                    elseif qz < 0.2 then q = q + (p - q) * ((0.2 - qz) / (pz - qz)); qz = 0.2 end
+                    local x1 = (0.5 + (m[1] * p.X + m[2] * p.Y + m[3] * p.Z + m[4]) / pz * 0.5) * vp.X
+                    local y1 = (0.5 - (m[5] * p.X + m[6] * p.Y + m[7] * p.Z + m[8]) / pz * 0.5) * vp.Y
+                    local x2 = (0.5 + (m[1] * q.X + m[2] * q.Y + m[3] * q.Z + m[4]) / qz * 0.5) * vp.X
+                    local y2 = (0.5 - (m[5] * q.X + m[6] * q.Y + m[7] * q.Z + m[8]) / qz * 0.5) * vp.Y
+                    if glow then
+                        Line(x1, y1, x2, y2, glowCol, Z.box - 1, a * 0.2, thick + 6)
+                        Line(x1, y1, x2, y2, glowCol, Z.box - 1, a * 0.4, thick + 3)
+                    end
+                    Line(x1, y1, x2, y2, T.color.value, Z.box, a, thick)
+                end
+            end
+        end
+    end
+end)
+
+DCUI:AddHud(function()
+    local vp = ctx.vp
+    if not circle.value or not vp then return end
+    Circ(vp.X / 2, vp.Y / 2, A.fov.value, circleColor.value, Z.box, 1, circleThick.value)
+end)
+
 local adapt = aim:Section("Adaptive H/B", "Right")
 adapt:Label("For Aim Mode: Adaptive")
 A.hsLimit = adapt:Slider("Headshot Limit", 3, 1, 1, 10, nil, nil, "Headshots in a row before it aims at the body")
 A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it aims at the body before going back to the head")
 
--- ═══════════════════════════════════════════════════════════════════════
--- Aimbot core (с новой баллистикой)
--- ═══════════════════════════════════════════════════════════════════════
 ;(function()
     local sqrt, abs = math.sqrt, math.abs
+    local V3 = Vector3.new
+    local BULLET_G, TARGET_G, MAX_V = 70, 196.2, 120
     local S = { lock = nil, acqAt = 0, last = 0, npcs = {}, live = {}, liveOf = nil,
         speed = nil, speedAt = 0, hsRun = 0, bodyUntil = 0, hsBase = nil, hsAt = 0, deadNpc = {} }
     DCUI.Aim = S
-
-    -- новая баллистика: значения из ServerTemplate (если доступны)
-    local BULLET_G_DEFAULT = 70  -- fallback
-    local TARGET_G = 196.2
-    local MAX_V = 120
-
-    local function getBulletG()
-        if DCUI.ServerTemplate and type(DCUI.ServerTemplate.ProjectileDrop) == "number" then
-            return DCUI.ServerTemplate.ProjectileDrop
-        end
-        return BULLET_G_DEFAULT
-    end
-
     local function has(dd, name)
         local v = dd.value and dd.value[1]
         return v == name or v == "Both"
     end
-
     local function heldItem()
         local me = Svc("Players").LocalPlayer.Name
         return Svc("ReplicatedStorage").Players[me].Status.GameplayVariables.EquippedTool.Value
     end
-
     local function readSpeed(item)
-        local RSs = Svc("ReplicatedStorage")
+        local RS = Svc("ReplicatedStorage")
         if not item then return nil end
         local src
         local atts = item:FindFirstChild("Attachments")
@@ -2983,14 +4028,13 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
             if i > top and (Attr(n, "Amount") or 1) > 0 then top, ammo = i, Attr(n, "AmmoType") end
         end
         if not ammo then
-            local rw = RSs.RangedWeapons:FindFirstChild(item.Name)
+            local rw = RS.RangedWeapons:FindFirstChild(item.Name)
             ammo = rw and Attr(rw, "DefaultAmmo")
         end
-        local node = ammo and RSs.AmmoTypes:FindFirstChild(ammo)
+        local node = ammo and RS.AmmoTypes:FindFirstChild(ammo)
         local mv = node and Attr(node, "MuzzleVelocity")
         return type(mv) == "number" and mv > 0 and mv or nil
     end
-
     DCUI.Loop("npc list", function()
         while not DCUI.dead do
             if not DCUI.Boot and DCUI.AimWanted and has(A.target, "NPCs") then
@@ -3033,7 +4077,6 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
             Sleep(2)
         end
     end)
-
     local function alive(e)
         if e.dead then return false end
         local ok
@@ -3054,7 +4097,6 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         end
         return ok
     end
-
     local function listed(e)
         if e.npc then
             for _, x in ipairs(S.npcs) do if x.model == e.model then return true end end
@@ -3067,13 +4109,11 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         end
         return S.live[e] == true
     end
-
     local function modeName()
         local m = A.mode.value and A.mode.value[1]
         if m == "Body Only" or m == "Adaptive" then return m end
         return "Head Only"
     end
-
     local function partOf(e, now)
         if e.pilot and not e.head and not e.root then return e.pilot end
         local m = modeName()
@@ -3081,7 +4121,6 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         if body then return e.root or e.head end
         return e.head or e.root
     end
-
     local function pick(cx, cy, ox, oy, oz, now)
         local fov = A.fov.value
         local fov2 = fov * fov
@@ -3127,7 +4166,6 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         end
         return best
     end
-
     local function adaptTick(now)
         if modeName() ~= "Adaptive" or now - S.hsAt < 0.15 then return end
         S.hsAt = now
@@ -3149,16 +4187,14 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
             end
         end
     end
-
     local function predict(px, py, pz, vx, vy, vz, ox, oy, oz, speed, step, fall)
         fall = fall or 0
         local t, ax, ay, az = 0, px, py, pz
-        local bg = getBulletG()
         for _ = 1, 8 do
             local ty = py + vy * t
             if fall > 0 then ty = math.max(ty - 0.5 * TARGET_G * t * t * fall, py - 30) end
             ax, az = px + vx * t, pz + vz * t
-            ay = ty + 0.5 * bg * t * math.max(t - step, 0)
+            ay = ty + 0.5 * BULLET_G * t * math.max(t - step, 0)
             local dx, dy, dz = ax - ox, ay - oy, az - oz
             local nt = sqrt(dx * dx + dy * dy + dz * dz) / speed
             if abs(nt - t) < 1e-4 then break end
@@ -3167,7 +4203,6 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         return ax, ay, az
     end
     S.predict, S.readSpeed = predict, readSpeed
-
     local function gunLook(cam, now)
         local vm = cam:FindFirstChild("ViewModel")
         local vmAddr = vm and vm.Address
@@ -3199,7 +4234,6 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         if S.apPick ~= (pick and pick.addr) then S.apPick, S.gFilt, S.gPrev = pick and pick.addr, nil, nil end
         return pick and pick.part.CFrame.LookVector
     end
-
     local function unturn(cx, cy, cz, gx, gy, gz, dx, dy, dz)
         local dot = math.clamp(cx * gx + cy * gy + cz * gz, -1, 1)
         local ang = math.acos(dot)
@@ -3214,7 +4248,6 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
             dy * co + xy * si + ky * kd * (1 - co),
             dz * co + xz * si + kz * kd * (1 - co)
     end
-
     local function bulletOrigin(now)
         local lp = Svc("Players").LocalPlayer
         local ch = lp.Character
@@ -3240,14 +4273,11 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         end
         return bx, by, bz
     end
-
     local function yp(x, y, z)
         local l = sqrt(x * x + y * y + z * z)
         return math.deg(math.atan2(-x, -z)), math.deg(math.asin(math.clamp(y / l, -1, 1)))
     end
     local function wrap(d) if d > 180 then return d - 360 elseif d < -180 then return d + 360 end return d end
-
-    -- MAIN AIM LOOP
     DCUI:AddHud(function(now)
         local dt = math.min(math.max(now - S.last, 1 / 240), 0.1)
         S.last = now
@@ -3262,8 +4292,11 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
             if not firingNow and (addr ~= S.speedItem or (now - (S.speedRead or 0) > 5 and not S.lock)) then
                 S.speedItem, S.speedRead = addr, now
                 if addr then
+                    DCUI.Log.event("aim ammo read", true)
                     local okS, sp = pcall(readSpeed, item)
+                    local was = S.speed
                     S.speed = okS and sp or nil
+                    if S.speed ~= was then DCUI.Log.event("aim ammo " .. tostring(S.speed)) end
                 else
                     S.speed = nil
                 end
@@ -3325,7 +4358,9 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
                         local h = sqrt(vx * vx + vz * vz)
                         if mm > 0.5 and mm < 1.5 then
                             vx, vz = mx / mm * h, mz / mm * h
-                        elseif mm < 0.05 then stopping = true end
+                        elseif mm < 0.05 then
+                            stopping = true
+                        end
                     end
                 end
                 local rawVy = vy
@@ -3383,8 +4418,8 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         end
         ax, ay, az = ox + dx * dist, oy + dy * dist, oz + dz * dist
         local alpha = 1 - (1 - 1 / (1 + A.smooth.value)) ^ (dt * 60)
-        local cx2, cy2, cz2 = ox + look.X * dist, oy + look.Y * dist, oz + look.Z * dist
-        local tx, ty, tz = cx2 + (ax - cx2) * alpha, cy2 + (ay - cy2) * alpha, cz2 + (az - cz2) * alpha
+        local cx, cy, cz = ox + look.X * dist, oy + look.Y * dist, oz + look.Z * dist
+        local tx, ty, tz = cx + (ax - cx) * alpha, cy + (ay - cy) * alpha, cz + (az - cz) * alpha
         local roll = math.atan2(cf.RightVector.Y, cf.UpVector.Y)
         local leaning = (S.meLean and S.meLean ~= 0) or abs(roll) > math.rad(1)
         if not leaning then
@@ -3395,7 +4430,7 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
         local curY, curP = yp(look.X, look.Y, look.Z)
         local okF, fov = pcall(function() return cam.FieldOfView end)
         fov = okF and type(fov) == "number" and fov or 70
-        local fk = floor(fov + 0.5)
+        local fk = math.floor(fov + 0.5)
         S.mkBy = S.mkBy or {}
         local mk = S.mkBy[fk] or 0.18 * fov / 70
         if S.mSent and now - (S.mAt or 0) > 0.1 then S.mSent = nil end
@@ -3420,1509 +4455,819 @@ A.bodyRec = adapt:Slider("Body Recover", 2.5, 0.5, 0, 10, "s", nil, "How long it
     end)
 end)()
 
--- ═══════════════════════════════════════════════════════════════════════
--- FOV Circle + ShotTracers
--- ═══════════════════════════════════════════════════════════════════════
-DCUI:AddHud(function()
-    local vp = ctx.vp
-    if not circle.value or not vp then return end
-    Circ(vp.X / 2, vp.Y / 2, A.fov.value, circleColor.value, Z.box, 1, circleThick.value)
-end)
+local thSec = aim:Section("Target HUD", "Right")
+local thOn = thSec:Toggle("Enabled", false, function(v)
+    TargetHud.on = v
+    if not v then TargetHud.cur = nil end
+end, "Stat card for the player at your crosshair, above the hotbar")
+thSec:Dropdown("Show", TH_FIELDS, TH_FIELDS, true, thSetShow, "Pick what the card shows"):DependsOn(thOn)
 
-DCUI.ShotTracers = { list = {}, reach = 400 }
-function DCUI.ShotTracers.aim()
-    local W = DCUI.World
-    local part = DCUI.GunAimPart and DCUI.GunAimPart()
-    if not (part and W.ok and W.Part.Primitive and W.Prim.CFrame and W.Prim.Position) then return nil end
-    local prim = memory_read("uintptr", part + W.Part.Primitive)
-    if not prim or prim == 0 then return nil end
-    local rot, pos = memory_read("buffer", prim + W.Prim.CFrame, 36), memory_read("buffer", prim + W.Prim.Position, 12)
-    if not (rot and pos and #rot == 36 and #pos == 12) then return nil end
-    local m = { string.unpack("<fffffffff", rot) }
-    local look = V3(-m[3], -m[6], -m[9])
-    local len = look.Magnitude
-    if len ~= len or math.abs(len - 1) > 0.05 then return nil end
-    return V3(string.unpack("<fff", pos)), look
-end
-function DCUI.ShotTracers.add(now)
-    local T2 = DCUI.ShotTracers
-    local origin, look = T2.aim()
-    if not origin then return end
-    local reach = T2.reach
-    for _, e in ipairs(DCUI.TargetHud.list) do
-        if e.hpos then
-            local along = (e.hpos - origin):Dot(look)
-            if along > 2 and along < reach and (origin + look * along - e.hpos).Magnitude < 3 then reach = along end
-        end
+---------------------------------------------------------------------------------------------
+-- VISUALS tab
+---------------------------------------------------------------------------------------------
+local vis = win:Tab("Visuals")
+;(function()
+-- World overrides. Offsets from getvexor.fyi/offsets.hpp (memory writes at build-specific offsets)
+local World = { ok = false, saved = {}, warned = false }
+
+local function wLoadOffsets()
+    local okV, running = pcall(getrbxversion)
+    local CACHE = "DeltaCore/offsets.txt"
+    local okC, raw = pcall(readfile, CACHE)
+    if not (okC and type(raw) == "string" and okV and raw:match('ClientVersion%s*=%s*"([^"]+)"') == running) then
+        local okF, got = pcall(function() return DCUI.Http("https://getvexor.fyi/offsets.hpp") end)
+        if not okF or type(got) ~= "string" or #got < 500 then return false, "couldn't download offsets" end
+        raw = got
+        if okV and raw:match('ClientVersion%s*=%s*"([^"]+)"') == running then pcall(writefile, CACHE, raw) end
     end
-    if #T2.list >= 60 then table.remove(T2.list, 1) end
-    T2.list[#T2.list + 1] = { pts = { origin, origin + look * reach }, at = now }
-end
-function DCUI.ShotTracers.view(vp)
-    local V = DCUI.World and DCUI.World.VE
-    if V and V.Pointer and V.ViewMatrix and getbase then
-        local ve = memory_read("uintptr", getbase() + V.Pointer)
-        local buf = ve and ve ~= 0 and memory_read("buffer", ve + V.ViewMatrix, 64)
-        if buf and #buf == 64 then
-            local m = { string.unpack("<ffffffffffffffff", buf) }
-            local len = sqrt(m[13] ^ 2 + m[14] ^ 2 + m[15] ^ 2)
-            if len == len and abs(len - 1) < 0.05 then return m end
-        end
+    local dumpVer = raw:match('ClientVersion%s*=%s*"([^"]+)"')
+    if not dumpVer or not okV or dumpVer ~= running then
+        return false, "offsets are for " .. tostring(dumpVer) .. ", Roblox is " .. tostring(okV and running or "unknown")
     end
-    local cam = ctx.cam
-    if not cam then return nil end
-    local okC, cf, fov = pcall(function() return cam.CFrame, cam.FieldOfView end)
-    if not okC or not cf or type(fov) ~= "number" then return nil end
-    local e, l = cf.Position, cf.LookVector
-    local ky = 1 / math.tan(math.rad(fov) / 2)
-    local r, u = cf.RightVector * (ky * vp.Y / vp.X), cf.UpVector * ky
-    return { r.X, r.Y, r.Z, -e:Dot(r), u.X, u.Y, u.Z, -e:Dot(u), 0, 0, 0, 0, l.X, l.Y, l.Z, -e:Dot(l) }
+    local parsed, ns = {}, nil
+    for line in raw:gmatch("[^\n]+") do
+        local n = line:match("namespace%s+(%w+)%s*{")
+        if n then ns = n; parsed[n] = parsed[n] or {} end
+        if ns then
+            local k, v = line:match("uintptr_t%s+(%w+)%s*=%s*(0x%x+)")
+            local n = tonumber(v)
+            if k and n and n > 0 then parsed[ns][k] = n end
+        end
+        if line:match("^%s*}") then ns = nil end
+    end
+    if not (parsed.Lighting and parsed.Atmosphere and parsed.ColorCorrectionEffect) then
+        return false, "offsets file has no Lighting data"
+    end
+    World.L, World.A, World.C, World.T, World.B, World.R, World.U, World.M =
+        parsed.Lighting, parsed.Atmosphere, parsed.ColorCorrectionEffect, parsed.Terrain or {},
+        parsed.BloomEffect or {}, parsed.SunRaysEffect or {}, parsed.BlurEffect or {}, parsed.Misc or {}
+    World.S, World.Cam, World.DOF = parsed.Sky or {}, parsed.Camera or {}, parsed.DepthOfFieldEffect or {}
+    World.Hum = parsed.Humanoid or {}
+    World.PE = parsed.ParticleEmitter or {}
+    World.Inst = parsed.Instance or {}
+    World.Part, World.Prim, World.Plr = parsed.BasePart or {}, parsed.Primitive or {}, parsed.Player or {}
+    World.VE = parsed.VisualEngine or {}
+    return true
 end
 
-DCUI:AddHud(function(now)
-    local T2 = DCUI.ShotTracers
-    if not (T2.on and T2.on.value) then
-        if #T2.list > 0 then T2.list = {} end
-        T2.left, T2.node = nil, nil
+DCUI.World = World
+DCUI.Mem = {}
+DCUI.Mem.GUI_VISIBLE = 0x345
+
+DCUI.Mem.prims = setmetatable({}, { __mode = "k" })
+function DCUI.Mem.partVec(part, field)
+    local B, Pr, I = World.Part, World.Prim, World.Inst
+    local off = Pr and Pr[field]
+    if not (off and B.Primitive and I.Parent and B.Primitive > I.Parent) then
+        return field == "Position" and part.Position or part.AssemblyLinearVelocity
+    end
+    local c = DCUI.Mem.prims[part]
+    if not c then
+        local a = part.Address
+        c = { a = a, prim = memory_read("uintptr", a + B.Primitive) }
+        DCUI.Mem.prims[part] = c
+    end
+    local span = B.Primitive - I.Parent
+    local head = memory_read("buffer", c.a + I.Parent, span + 8)
+    if not head or #head < span + 8 then return nil end
+    if c.prim == 0 or string.unpack("<I8", head, 1) == 0 or string.unpack("<I8", head, span + 1) ~= c.prim then return nil end
+    local vec = memory_read("buffer", c.prim + off, 12)
+    if not vec or #vec < 12 then return nil end
+    local x, y, z = string.unpack("<fff", vec)
+    if x ~= x or y ~= y or z ~= z or math.abs(x) > 1e6 or math.abs(y) > 1e6 or math.abs(z) > 1e6 then return nil end
+    return Vector3.new(x, y, z)
+end
+function DCUI.Mem.partPos(part) return DCUI.Mem.partVec(part, "Position") end
+function DCUI.Mem.partVel(part) return DCUI.Mem.partVec(part, "AssemblyLinearVelocity") end
+
+function DCUI.Mem.character(playerAddr)
+    local off = World.Plr and World.Plr.ModelInstance
+    return off and memory_read("uintptr", playerAddr + off) or 0
+end
+function DCUI.Mem.parented(addr)
+    local off = World.Inst and World.Inst.Parent
+    return off ~= nil and addr ~= 0 and memory_read("uintptr", addr + off) ~= 0
+end
+function DCUI.Mem.childOf(addr, parentAddr)
+    local off = World.Inst and World.Inst.Parent
+    if not off or not addr or not parentAddr then return true end
+    return memory_read("uintptr", addr + off) == parentAddr
+end
+
+DCUI.Pl = { at = -1 }
+function DCUI.PlayerSig()
+    local P = DCUI.Pl
+    local now = os.clock()
+    if P.sig and now - P.at < 0.004 then return P.sig, P.n end
+    local I = World.Inst
+    if not (I and I.ChildrenStart and I.ChildrenEnd and I.ChildrenStride) then return nil end
+    if not P.addr then
+        local okA, a = pcall(function() return Svc("Players").Address end)
+        if not okA or not a then return nil end
+        P.addr = a
+    end
+    local c = memory_read("uintptr", P.addr + I.ChildrenStart)
+    local se = memory_read("buffer", c, I.ChildrenEnd + 8)
+    if not se or #se < I.ChildrenEnd + 8 then P.sig, P.n, P.at = nil, nil, now return false, -1 end
+    local st, en = string.unpack("<I8", se, 1), string.unpack("<I8", se, I.ChildrenEnd + 1)
+    local n = (en - st) // I.ChildrenStride
+    if n < 0 or n > 400 then P.sig, P.n, P.at = nil, nil, now return false, -1 end
+    P.sig, P.n, P.at = n > 0 and memory_read("buffer", st, n * I.ChildrenStride) or "", n, now
+    return P.sig, n
+end
+
+DCUI.HUM_DEAD = 15
+function DCUI.HumRead(addr)
+    local H = World.Hum
+    if not (addr and H and H.Health and H.MaxHealth) then return nil end
+    local hp, mhp = memory_read("float", addr + H.Health), memory_read("float", addr + H.MaxHealth)
+    local dead = hp <= 0
+    if not dead and H.HumanoidState and H.HumanoidStateID then
+        local sp = memory_read("uintptr", addr + H.HumanoidState)
+        dead = sp ~= 0 and memory_read("int", sp + H.HumanoidStateID) == DCUI.HUM_DEAD
+    end
+    return hp, mhp, dead
+end
+function DCUI.PlayerList()
+    local P = DCUI.Pl
+    local sig = DCUI.PlayerSig()
+    if not sig or sig ~= P.listSig or not P.list then
+        local ok, l = pcall(function() return Svc("Players"):GetPlayers() end)
+        P.list, P.listSig = ok and l or {}, sig or nil
+    end
+    return P.list, sig
+end
+
+function DCUI.Mem.children(addr)
+    local I = World.Inst
+    local cOff, eOff, stride = I.ChildrenStart, I.ChildrenEnd, I.ChildrenStride
+    if not (cOff and eOff and stride) then return {} end
+    local out = {}
+    local okC, c = pcall(memory_read, "uintptr", addr + cOff)
+    if not okC or c == 0 then return out end
+    local okS, se = pcall(memory_read, "buffer", c, eOff + 8)
+    if not okS or #se < eOff + 8 then return out end
+    local s, e = string.unpack("<I8", se, 1), string.unpack("<I8", se, eOff + 1)
+    local n = (e - s) // stride
+    if n <= 0 or n > 100000 then return out end
+    local okR, raw = pcall(memory_read, "buffer", s, n * stride)
+    if not okR or #raw < n * stride then return out end
+    for i = 0, n - 1 do
+        local ch = string.unpack("<I8", raw, i * stride + 1)
+        if ch ~= 0 then out[#out + 1] = ch end
+    end
+    return out
+end
+
+function DCUI.Mem.walk(root, fn, stop, budget)
+    local I = World.Inst
+    local cd, co, ce, st = I.ClassDescriptor, I.ChildrenStart, I.ChildrenEnd, I.ChildrenStride
+    if not (cd and co and ce and st) or co <= cd then return false end
+    budget = budget or 0.004
+    local span = co - cd + 8
+    local unpack, read, clock = string.unpack, memory_read, os.clock
+    local stack, top, count = { root }, 1, 0
+    local t = clock()
+    while top > 0 and count < 300000 do
+        local a = stack[top]
+        stack[top] = nil
+        top = top - 1
+        count = count + 1
+        local h = read("buffer", a + cd, span)
+        local desc, c = unpack("<I8", h, 1), unpack("<I8", h, span - 7)
+        if desc ~= 0 then
+            fn(a, desc)
+            if c ~= 0 then
+                local se = read("buffer", c, ce + 8)
+                local s, e = unpack("<I8", se, 1), unpack("<I8", se, ce + 1)
+                local n = (e - s) // st
+                if n > 0 and n <= 100000 then
+                    local raw = read("buffer", s, n * st)
+                    for i = 0, n - 1 do
+                        local ch = unpack("<I8", raw, i * st + 1)
+                        if ch ~= 0 then
+                            top = top + 1
+                            stack[top] = ch
+                        end
+                    end
+                end
+            end
+        end
+        if clock() - t > budget then
+            Sleep(0.001)
+            if stop and stop() then return false end
+            t = clock()
+        end
+    end
+    return true
+end
+
+local ok, msg = wLoadOffsets()
+World.ok, World.msg = ok, not ok and msg or nil
+if not ok and msg:find("^offsets are for") then DCUI.VisualsOff = msg end
+if DCUI.Boot and not DCUI.Boot.ready then DCUI.Boot.ready, DCUI.Boot.readyAt, DCUI.Boot.failed = true, tick(), not ok or nil end
+if not ok then
+    DCUI.Loop("offset retry", function()
+        while not DCUI.dead do
+            for _ = 1, 6000 do
+                if DCUI.dead then return end
+                Sleep(0.1)
+            end
+            local ok2, msg2 = wLoadOffsets()
+            if ok2 then
+                if DCUI.VisualsOff then
+                    DCUI:Notify("Visuals", "Offsets for this Roblox version are out, reload DeltaCore to turn Visuals on", 6, "success")
+                else
+                    if World.warned then DCUI:Notify("World", "Offsets updated, overrides are on again", 4, "success") end
+                    World.ok, World.msg, World.warned = true, nil, false
+                end
+                return
+            end
+            World.msg = msg2
+        end
+    end, true)
+end
+end)()
+
+if not DCUI.VisualsOff then (function()
+local World = DCUI.World
+local world, atmo = vis:MultiSection({ "World", "Atmosphere" }, "Left")
+local noFog = world:Toggle("No Fog", false, nil, "Clears the fog and atmosphere haze")
+local noGrass = world:Toggle("No Grass", false, nil, "Turns off terrain grass")
+local noBloom = world:Toggle("No Bloom", false, nil, "Turns off Lighting bloom")
+local noRays = world:Toggle("No Sun Rays", false, nil, "Turns off Lighting sun rays")
+local noInvBlur, noUnderwater, noAdsBlur
+local noWeather = world:Toggle("No Rain / Snow", false, nil, "Zeroes the game's rain and snow amounts")
+local neon = world:Toggle("Neon Water", false, function(v)
+    if v and World.clearWater and World.clearWater.value then World.clearWater:Set(false) end
+end, "Recolours the water")
+local waterColor = world:Colorpicker("Water Color", RGB(70, 200, 255)):DependsOn(neon)
+local skyRot = world:Slider("Sky Rotation", 0, 1, 0, 360, nil, nil, "Turns the skybox; 0 leaves the game's sky")
+local noShadows = world:Toggle("No Shadows", false, nil, "Turns off shadows")
+World.fullbright = world:Toggle("Fullbright", false, nil, "Lights everything evenly, even at night")
+World.clearWater = world:Toggle("Clear Water", false, function(v)
+    if v and neon.value then neon:Set(false) end
+end, "Flat, see-through water with no waves")
+
+;(function()
+    local noPart = world:Toggle("No Particles", false, nil, "Removes muzzle flash, smoke, sparks, fire and other particle effects")
+    local held = {}
+    local pDesc
+    local function hold(a, seen)
+        seen[a] = true
+        if held[a] then return end
+        local lo, hi = memory_read("float", a), memory_read("float", a + 4)
+        if lo >= 0 and hi >= lo and hi < 100 and hi > 0 then
+            held[a] = { lo, hi }
+            memory_write("float", a, 0)
+            memory_write("float", a + 4, 0)
+        end
+    end
+    local function scan(root, seen)
+        local off = World.PE and World.PE.Lifetime
+        if not off then return end
+        local okD, all = pcall(function() return root:GetDescendants() end)
+        if not okD then return end
+        for i, d in ipairs(all) do
+            if not noPart.value or DCUI.dead then return end
+            pcall(function()
+                if d.ClassName == "ParticleEmitter" then
+                    if not pDesc and World.Inst.ClassDescriptor then
+                        pDesc = memory_read("uintptr", d.Address + World.Inst.ClassDescriptor)
+                    end
+                    hold(d.Address + off, seen)
+                end
+            end)
+            if i % 1500 == 0 then Sleep() end
+        end
+    end
+    local function memScan(seen)
+        local off = World.PE and World.PE.Lifetime
+        if not off then return end
+        local okA, root = pcall(function() return workspace.Address end)
+        if not okA then return end
+        pcall(DCUI.Mem.walk, root, function(a, desc)
+            if desc == pDesc then pcall(hold, a + off, seen) end
+        end, function() return not noPart.value or DCUI.dead end)
+    end
+    local function restore()
+        for a, v in pairs(held) do
+            local okL, lo = pcall(memory_read, "float", a)
+            local okH, hi = pcall(memory_read, "float", a + 4)
+            if okL and okH and lo == 0 and hi == 0 then
+                pcall(memory_write, "float", a, v[1])
+                pcall(memory_write, "float", a + 4, v[2])
+            end
+        end
+        held = {}
+    end
+    DCUI.Loop("no particles", function()
+        local on, rsSeen = false, {}
+        while not DCUI.dead do
+            if noPart.value and not DCUI.Boot then
+                if not on then
+                    on, rsSeen = true, {}
+                    scan(Svc("ReplicatedStorage"), rsSeen)
+                end
+                local seen = {}
+                if pDesc and pDesc ~= 0 then memScan(seen) else scan(workspace, seen) end
+                for a in pairs(held) do if not seen[a] and not rsSeen[a] then held[a] = nil end end
+                for _ = 1, 200 do if not noPart.value or DCUI.dead then break end Sleep(0.1) end
+            else
+                if on then on = false restore() end
+                Sleep(0.25)
+            end
+        end
+        if not DCUI.serverLeft then restore() end
+    end)
+end)()
+
+local fogCol = atmo:Toggle("Custom Fog Color", false, nil, "Recolours the fog")
+local fogColor = atmo:Colorpicker("Fog Color", RGB(190, 200, 210)):DependsOn(fogCol)
+local customAtmo = atmo:Toggle("Custom Atmosphere", false, nil, "Sets the sky's density, haze and glare")
+local density = atmo:Slider("Density", 0.3, 0.05, 0, 1):DependsOn(customAtmo)
+local haze = atmo:Slider("Haze", 1, 0.1, 0, 10):DependsOn(customAtmo)
+local glare = atmo:Slider("Glare", 0, 0.1, 0, 10):DependsOn(customAtmo)
+local tint = atmo:Toggle("Color Tint", false, nil, "Tints the screen and sets contrast")
+local tintColor = atmo:Colorpicker("Tint Color", RGB(255, 235, 215)):DependsOn(tint)
+local contrast = atmo:Slider("Contrast", 0, 0.05, -1, 1):DependsOn(tint)
+
+local function wReadField(base, off, kind)
+    if kind == "color" then
+        return { memory_read("float", base + off), memory_read("float", base + off + 4), memory_read("float", base + off + 8) }
+    end
+    return memory_read(kind, base + off)
+end
+local function wWriteField(base, off, kind, v)
+    if kind == "color" then
+        local r, g, b
+        if type(v) == "table" then r, g, b = v[1], v[2], v[3] else r, g, b = v.R, v.G, v.B end
+        memory_write("float", base + off, r)
+        memory_write("float", base + off + 4, g)
+        memory_write("float", base + off + 8, b)
+    else
+        memory_write(kind, base + off, v)
+    end
+end
+
+local WEATHER = { "LightRain", "HeavyRain", "LightSnow", "HeavySnow" }
+local Lighting = game:GetService("Lighting")
+local BASE_FIND = {
+    L = function() return Lighting end,
+    A = function() return Lighting:FindFirstChild("Atmosphere") end,
+    P = function() return Lighting:FindFirstChild("PostEffects") end,
+    T = function() return workspace:FindFirstChildOfClass("Terrain") end,
+    B = function() return Lighting:FindFirstChildOfClass("BloomEffect") end,
+    R = function() return Lighting:FindFirstChildOfClass("SunRaysEffect") end,
+    U = function() return Lighting:FindFirstChild("InventoryBlur") end,
+    W = function() return Lighting:FindFirstChild("WaterBlur") end,
+    D = function() return Lighting:FindFirstChild("DDOF") end,
+    Q = function() return Lighting:FindFirstChild("ADS_DOF") end,
+    S = function() return Lighting:FindFirstChildOfClass("Sky") end,
+}
+for _, n in ipairs(WEATHER) do
+    BASE_FIND[n] = function()
+        local ws = Lighting:FindFirstChild("WeatherStatus")
+        local fx = ws and ws:FindFirstChild("WeatherEffects")
+        local f = fx and fx:FindFirstChild(n)
+        return f and f:FindFirstChild("Rate")
+    end
+end
+local baseCache = {}
+local wBases = setmetatable({}, { __index = function(_, g)
+    local now = tick()
+    local c = baseCache[g]
+    if not c or now >= c.until_ then
+        local ok, inst = pcall(BASE_FIND[g])
+        c = { addr = ok and inst and inst.Address or nil, until_ = now + 2 + math.random() * 0.5 }
+        baseCache[g] = c
+    end
+    return c.addr
+end })
+
+local function wDesired()
+    local L, A, C, T, B, R, U = World.L, World.A, World.C, World.T, World.B, World.R, World.U
+    local d = {}
+    if noWeather.value and World.M.Value then
+        for _, n in ipairs(WEATHER) do d[n] = { n, World.M.Value, "double", 0, "guard", 1 } end
+    end
+    if neon.value and T.WaterColor then d.Water = { "T", T.WaterColor, "color", waterColor.value, true } end
+    if skyRot.value ~= 0 and World.S.SkyboxOrientation then
+        d.SkyRot = { "S", World.S.SkyboxOrientation, "float", skyRot.value, true }
+    end
+    if noBloom.value then d.Bloom = { "B", B.Enabled, "byte", 0, true } end
+    if noRays.value then d.Rays = { "R", R.Enabled, "byte", 0, true } end
+    if World.clearWater and World.clearWater.value and T.WaterWaveSize then
+        d.WaterWave = { "T", T.WaterWaveSize, "float", 0, true }
+        d.WaterClear = { "T", T.WaterTransparency, "float", 5, "guard" }
+    end
+    if noUnderwater and noUnderwater.value then
+        d.WaterBlur = { "W", U.Size, "float", 0, "guard" }
+        d.WaterFar = { "D", World.DOF.FarIntensity, "float", 0, "guard" }
+        d.WaterNear = { "D", World.DOF.NearIntensity, "float", 0, "guard" }
+        d.WaterClear = { "T", T.WaterTransparency, "float", (World.clearWater and World.clearWater.value) and 5 or 1, "guard" }
+    end
+    if noAdsBlur and noAdsBlur.value then
+        d.AdsBlur = { "Q", World.DOF.Enabled, "byte", 0, "guard", nil, true }
+    end
+    if noInvBlur and noInvBlur.value then
+        d.BlurOn = { "U", U.Enabled, "byte", 0, true }
+        d.BlurSize = { "U", U.Size, "float", 0, true }
+    end
+    if noGrass.value and T.WaterWaveSpeed then d.Grass = { "T", T.WaterWaveSpeed + 4, "byte", 0, true } end
+    if noShadows.value then d.Shadows = { "L", L.GlobalShadows, "byte", 0, true } end
+    if World.fullbright and World.fullbright.value and L.Ambient then
+        d.Ambient = { "L", L.Ambient, "color", { 1, 1, 1 }, "guard", nil, nil, nil, true }
+        if L.OutdoorAmbient then d.OutdoorAmbient = { "L", L.OutdoorAmbient, "color", { 1, 1, 1 }, "guard", nil, nil, true, true } end
+    end
+    if fogCol.value then d.Fog = { "L", L.FogColor, "color", fogColor.value } end
+    if customAtmo.value then
+        d.Density = { "A", A.Density, "float", density.value }
+        d.Haze = { "A", A.Haze, "float", haze.value }
+        d.Glare = { "A", A.Glare, "float", glare.value }
+    end
+    if noFog.value then
+        d.FogEnd = { "L", L.FogEnd, "float", 1e8, "guard" }
+        d.FogStart = { "L", L.FogStart, "float", 1e8, "guard" }
+        d.Density = { "A", A.Density, "float", 0, "guard" }
+        d.Haze = { "A", A.Haze, "float", 0, "guard" }
+        d.AtmoOffset = { "A", A.Offset, "float", 0, "guard" }
+    end
+    if tint.value then
+        d.Tint = { "P", C.TintColor, "color", tintColor.value }
+        d.Contrast = { "P", C.Contrast, "float", contrast.value }
+        d.TintOn = { "P", C.Enabled, "byte", 1 }
+    end
+    return d
+end
+
+local function wAnyOn()
+    return skyRot.value ~= 0 or noFog.value or noShadows.value or noGrass.value or neon.value or noBloom.value or noRays.value or noWeather.value
+        or (noInvBlur and noInvBlur.value) or (noUnderwater and noUnderwater.value) or (noAdsBlur and noAdsBlur.value)
+        or fogCol.value or customAtmo.value or tint.value or (World.clearWater and World.clearWater.value)
+        or (World.fullbright and World.fullbright.value)
+end
+
+local function wSame(a, b)
+    if type(a) == "number" and type(b) == "number" then return math.abs(a - b) < 1e-4 end
+    local ar = type(a) == "table" and a or { a.R, a.G, a.B }
+    local br = type(b) == "table" and b or { b.R, b.G, b.B }
+    for i = 1, 3 do if math.abs(ar[i] - br[i]) > 1e-4 then return false end end
+    return true
+end
+
+World.checked = {}
+function World.live(group, base)
+    local wChecked = World.checked
+    local now = os.clock()
+    local c = wChecked[group]
+    if c and c.base == base and now < c.until_ then return true end
+    local ok, inst = pcall(BASE_FIND[group])
+    local live = ok and inst and inst.Address == base
+    if live then wChecked[group] = { base = base, until_ = now + 0.5 }
+    else baseCache[group], wChecked[group] = nil, nil end
+    return live
+end
+
+World.fog = {
+    next = 0, burstUntil = 0, span = {},
+    want = { A = 0, L = 1e8 },
+    A = { Density = "Density", Haze = "Haze", AtmoOffset = "Offset" },
+    L = { FogEnd = "FogEnd", FogStart = "FogStart" },
+}
+function World.fogGroup(group, now)
+    local F, offs = World.fog, World[group]
+    local base = wBases[group]
+    if not base then return end
+    local span = F.span[group]
+    if not span then
+        local lo, hi
+        for _, name in pairs(F[group]) do
+            local o = offs[name]
+            if not o then return end
+            lo, hi = math.min(lo or o, o), math.max(hi or o, o)
+        end
+        span = { lo = lo, size = hi - lo + 4 }
+        F.span[group] = span
+    end
+    local buf = memory_read("buffer", base + span.lo, span.size)
+    if not buf or #buf < span.size then return end
+    local want, live = F.want[group], nil
+    for key, name in pairs(F[group]) do
+        local sv = World.saved[key]
+        local cur = string.unpack("<f", buf, offs[name] - span.lo + 1)
+        if sv and sv.base == base and sv.wrote == want and cur == cur and math.abs(cur - want) > 1e-4 then
+            if live == nil then live = World.live(group, base) end
+            if not live then return end
+            sv.orig = cur
+            memory_write("float", base + offs[name], want)
+            F.burstUntil = now + 2
+        end
+    end
+end
+function World.fogPass(now)
+    local F = World.fog
+    local ok, err = pcall(World.fogGroup, "A", now)
+    if ok and now < F.burstUntil then ok, err = pcall(World.fogGroup, "L", now) end
+    if not ok and not F.failed then F.failed = true; DCUI.Log.event("no fog fast path: " .. tostring(err)) end
+    if now < F.burstUntil and not F.loop then
+        F.loop = true
+        DCUI.Log.step("fog burst")
+        task.spawn(function()
+            while not DCUI.dead and noFog.value and os.clock() < F.burstUntil do
+                World.fogPass(os.clock())
+                Sleep(0.001)
+            end
+            F.loop = false
+        end)
+    end
+end
+World.fog.conn = RunService.RenderStepped:Connect(function()
+    local F = World.fog
+    if DCUI.dead then
+        if F.conn then pcall(function() F.conn:Disconnect() end); F.conn = nil end
         return
     end
-    local left, node = DCUI.GunBullets()
-    if left and node == T2.node and T2.left and left < T2.left and T2.left - left <= 2 then T2.add(now) end
-    T2.left, T2.node = left, node
-    if #T2.list == 0 then return end
-    local vp = ctx.vp
-    if not vp then return end
-    local m = T2.view(vp)
-    if not m then return end
-    local life = T2.time.value
-    local glow, glowCol, thick = T2.glow.value, T2.glowColor.value, T2.thick.value
-    for i = #T2.list, 1, -1 do
-        local tr = T2.list[i]
-        local age = now - tr.at
-        if age >= life then
-            table.remove(T2.list, i)
-        else
-            local a = 1 - age / life
-            for j = 1, #tr.pts - 1 do
-                local p, q = tr.pts[j], tr.pts[j + 1]
-                local pz = m[13] * p.X + m[14] * p.Y + m[15] * p.Z + m[16]
-                local qz = m[13] * q.X + m[14] * q.Y + m[15] * q.Z + m[16]
-                if pz >= 0.2 or qz >= 0.2 then
-                    if pz < 0.2 then p = p + (q - p) * ((0.2 - pz) / (qz - pz)); pz = 0.2
-                    elseif qz < 0.2 then q = q + (p - q) * ((0.2 - qz) / (pz - qz)); qz = 0.2 end
-                    local x1 = (0.5 + (m[1] * p.X + m[2] * p.Y + m[3] * p.Z + m[4]) / pz * 0.5) * vp.X
-                    local y1 = (0.5 - (m[5] * p.X + m[6] * p.Y + m[7] * p.Z + m[8]) / pz * 0.5) * vp.Y
-                    local x2 = (0.5 + (m[1] * q.X + m[2] * q.Y + m[3] * q.Z + m[4]) / qz * 0.5) * vp.X
-                    local y2 = (0.5 - (m[5] * q.X + m[6] * q.Y + m[7] * q.Z + m[8]) / qz * 0.5) * vp.Y
-                    if glow then
-                        Line(x1, y1, x2, y2, glowCol, Z.box - 1, a * 0.2, thick + 6)
-                        Line(x1, y1, x2, y2, glowCol, Z.box - 1, a * 0.4, thick + 3)
-                    end
-                    Line(x1, y1, x2, y2, T2.color.value, Z.box, a, thick)
-                end
-            end
-        end
-    end
+    if not noFog.value or DCUI.Boot or not World.ok then return end
+    local now = os.clock()
+    if now >= F.burstUntil and now < F.next then return end
+    F.next = now + 1 / 144
+    World.fogPass(now)
 end)
 
--- ═══════════════════════════════════════════════════════════════════════
--- ★ Weapon Mods (controller scan + springs + guard)
--- ═══════════════════════════════════════════════════════════════════════
-local wm = win:Tab("Weapon")
-local wms = wm:Section("Weapon Mods", "Left")
-local wmToggle = function(name, def, cb, tip) return wms:Toggle(name, def, cb, tip) end
-
-local iads = wmToggle("Instant ADS", false, nil, "Aims in and out almost instantly")
-local noBob = wmToggle("No Weapon Bob", false, nil, "Stops the weapon swaying")
-wmToggle("No Sway", false, nil, "The gun stays centred on your crosshair: no lag behind the camera and no free-aim drift from the hip")
-local fauto = wmToggle("Unlock Firemodes", false, nil, "Semi-auto guns keep firing while you hold the trigger (not bolt-action guns)")
-wmToggle("Instant Bolt", false, nil, "Bolt-action guns skip the bolt between shots (they fire while you hold the trigger)")
-local fr = wmToggle("Fire Rate", false, nil, "Fires faster")
-local frMult = wms:Slider("Fire Rate Multiplier", 1.5, 0.1, 1, 3, "x"):DependsOn(fr)
-local noWall = wmToggle("No Tilt", false, nil, "The gun stays put next to walls instead of tilting back")
-local noRecoil = wms:Toggle("No Recoil", false, nil, "Stops the camera and gun kick")
-local recoilPct = wms:Slider("Recoil Reduction", 100, 5, 0, 100, "%", nil, "Below 100% scales the spring instead of freezing it"):DependsOn(noRecoil)
-local irec = wmToggle("Instant Recovery", false, nil, "The recoil pattern steps back every frame so bursts start from the first shot")
-local noAnim = wms:Toggle("No Kick", false, nil, "No Use animation swing on the view model")
-
--- Bullet Tracers (настройки)
-local btSec = wm:Section("Bullet Tracers", "Right")
-local T3 = DCUI.ShotTracers
-T3.on = btSec:Toggle("Enabled", false, nil, "Draws the path of each shot you fire")
-T3.color = btSec:Colorpicker("Color", RGB(255, 200, 60)):DependsOn(T3.on)
-T3.time = btSec:Slider("Time", 1.5, 0.1, 0.3, 5, "s", nil, "How long each line stays"):DependsOn(T3.on)
-T3.thick = btSec:Slider("Thickness", 1, 1, 1, 3, "px"):DependsOn(T3.on)
-T3.glow = btSec:Toggle("Glow", false, nil, "Soft wider line under each tracer"):DependsOn(T3.on)
-T3.glowColor = btSec:Colorpicker("Glow Color", RGB(255, 140, 0)):DependsOn(T3.glow)
-
-;(function()
-    local FIELDS = {
-        ads = { "AimInSpeed", "AimOutSpeed", "zoomSpeed" },
-        bob = { "swayMult", "WalkSwayModifer", "SprintSwayModifer", "IdleSwayModifier" },
-        rate = { "FireRate" },
-        mode = { "FireModeIndex" },
-        rec = { "RecoilPatternRecoverySpeed" },
-        bolt = { "FireModeIndex" },
-        wall = {}, recoil = {}, sway = {}, kick = {},
-        view = { "weaponOffSet" },
-        shots = { "Bullets" },
-    }
-    local ctrl = nil
-    local frozen = {}
-    local applied = {}
-    local ctrlSprings = nil
-    local ctrlTracks = nil
-    local ctrlAimPart = nil
-    local ctrlReloading = nil
-
-    local lpRef = nil
-    local function charAddr()
-        local ok, a = pcall(function()
-            lpRef = lpRef or Svc("Players").LocalPlayer
-            return lpRef.Character.Address
-        end)
-        return ok and a or 0
+World.RELIGHT = { lighting = 0xc68, scene = 0xbe8, alpha = { 0x370, 0x390 }, second = 0x708, bits = 0x8, bit = 16 }
+function World.relight()
+    local V, R = World.VE, World.RELIGHT
+    if not (V and V.Pointer and getbase) then return false end
+    local ve = memory_read("uintptr", getbase() + V.Pointer)
+    if not ve or ve == 0 or memory_read("uintptr", ve + R.lighting) ~= Lighting.Address then return false end
+    local scene = memory_read("uintptr", ve + R.scene)
+    if not scene or scene == 0 then return false end
+    for _, off in ipairs(R.alpha) do
+        if memory_read("float", scene + off) ~= 1 then return false end
     end
-
-    local function keyAt(addr)
-        local okP, kp = pcall(memory_read, "uintptr", addr + 16)
-        if not okP or not kp or kp == 0 then return nil end
-        local okS, k = pcall(memory_read, "string", kp + 24)
-        return okS and k or nil
+    local second = memory_read("uintptr", scene + R.second)
+    if not second or second == 0 then return false end
+    local bits = memory_read("int", second + R.bits)
+    if not bits or bits < 0 or bits > 63 then return false end
+    memory_write("int", second + R.bits, bit32.bor(bits, R.bit))
+    return true
+end
+function World.relightNow()
+    World.needRelight = nil
+    local ok, sent = pcall(World.relight)
+    if not (ok and sent) and not World.relightFailed then
+        World.relightFailed = true
+        DCUI.Log.event("relight not sent: " .. tostring(ok and "renderer check failed" or sent))
     end
-
-    DCUI.GunReloading = function()
-        if not ctrl or not ctrlReloading or keyAt(ctrlReloading) ~= "reloading" then return false end
-        local okT, tt = pcall(memory_read, "int", ctrlReloading + 12)
-        local okB, b = pcall(memory_read, "byte", ctrlReloading)
-        return okT and okB and tt == 1 and b ~= 0
-    end
-    DCUI.GunBullets = function()
-        local f = ctrl and ctrl.Bullets
-        if not f or keyAt(f.a) ~= "Bullets" then return nil end
-        local okB, node = pcall(memory_read, "buffer", f.a, 16)
-        if not okB or not node or #node < 16 then return nil end
-        local left, _, tag = string.unpack("<dI4I4", node)
-        if tag ~= 3 then return nil end
-        return left, f.a
-    end
-    DCUI.GunAimPart = function()
-        if not ctrl or not ctrlAimPart or keyAt(ctrlAimPart) ~= "aimPart" then return nil end
-        local okT, tt = pcall(memory_read, "int", ctrlAimPart + 12)
-        if not okT or tt ~= 8 then return nil end
-        local okU, ud = pcall(memory_read, "uintptr", ctrlAimPart)
-        local okI, inst = pcall(memory_read, "uintptr", (okU and ud or 0) + 16)
-        return okU and okI and inst ~= 0 and inst or nil
-    end
-
-    local FIELD_NAMES = {}
-    for _, list in pairs(FIELDS) do for _, f in ipairs(list) do FIELD_NAMES[f] = true end end
-
-    local function keyIsString(a)
-        local ok, t = pcall(memory_read, "int", a + 28)
-        return ok and t % 16 == 5
-    end
-    local tagTrusted = false
-    local function slotIs(a, name)
-        return keyAt(a) == name and (not tagTrusted or keyIsString(a))
-    end
-
-    local function mapController(a0)
-        local found, dist = {}, {}
-        local isCtrl, equipped, springsNode, ours = false, false, nil, false
-        local me = charAddr()
-        local strict, tagged = keyIsString(a0), 0
-        for k = -160, 160 do
-            local a = a0 + k * 32
-            local key = keyAt(a)
-            if key and keyIsString(a) then tagged = tagged + 1 elseif strict then key = nil end
-            if key == "equipping" then isCtrl = true
-            elseif key == "springs" then springsNode = a
-            elseif key == "clientAnimationTracks" then found.__tracks = a
-            elseif key == "aimPart" then found.__aimPart = a
-            elseif key == "reloading" then found.__reloading = a
-            elseif key == "FrameRateSync" then found.__frs = a
-            elseif key == "character" then
-                local okU, ud = pcall(memory_read, "uintptr", a)
-                local okI, inst = pcall(memory_read, "uintptr", (okU and ud or 0) + 16)
-                ours = okU and okI and me ~= 0 and inst == me
-            elseif key == "isEquipped" then
-                local okT, tt = pcall(memory_read, "int", a + 12)
-                local okB, b = pcall(memory_read, "byte", a)
-                equipped = okT and okB and tt == 1 and b ~= 0
-            elseif key and FIELD_NAMES[key] and (not found[key] or math.abs(k) < dist[key]) then
-                found[key], dist[key] = { a = a }, math.abs(k)
-            end
-        end
-        if not strict and tagged > 20 then return nil end
-        if strict and isCtrl then tagTrusted = true end
-        return isCtrl and found or nil, equipped, springsNode, ours
-    end
-
-    local function tableSize(t)
-        local b = {}
-        for i = 0, 15 do local ok, v = pcall(memory_read, "byte", t + i); b[i] = ok and v or 0 end
-        local best
-        for i = 0, 15 do
-            local l = b[i]
-            if l >= 1 and l <= 6 then
-                for j = 0, 15 do
-                    if j ~= i and b[j] == 2 ^ l - 1 and (not best or l > best) then best = l end
-                end
-            end
-        end
-        return best and 2 ^ best
-    end
-    local nodeOff = nil
-    local function nodeArray(t, n)
-        local function valid(arr)
-            if not arr or arr < 0x10000 or arr > 0x7FFFFFFFFFFF then return false end
-            for j = 0, math.min(n, 16) - 1 do
-                local okK, kp = pcall(memory_read, "uintptr", arr + j * 32 + 16)
-                if okK and kp and kp > 0x10000 and kp < 0x7FFFFFFFFFFF then
-                    local okB, tag0 = pcall(memory_read, "byte", kp)
-                    local okC, tag1 = pcall(memory_read, "byte", kp + 1)
-                    if (okB and tag0 == 5) or (okC and tag1 == 5) then return true end
-                end
-            end
-            return false
-        end
-        for _, off in ipairs(nodeOff and { nodeOff } or { 32, 16, 24, 40 }) do
-            local okN, arr = pcall(memory_read, "uintptr", t + off)
-            if okN and valid(arr) then
-                if nodeOff ~= off then nodeOff = off end
-                return arr
-            end
-        end
-        if nodeOff then nodeOff = nil; return nodeArray(t, n) end
-        return nil
-    end
-    local function nodesOf(tblNode)
-        local okT, tt = pcall(memory_read, "int", tblNode + 12)
-        if not okT or tt ~= 6 then return nil end
-        local okP, t = pcall(memory_read, "uintptr", tblNode)
-        if not okP or not t or t < 0x10000 then return nil end
-        local n = tableSize(t)
-        if not n then return nil end
-        local nodes = nodeArray(t, n)
-        if nodes then return nodes, n end
-        return nil
-    end
-    local BOB_SPRINGS = { walkCycle = true, sprintCycle = true, gunSway = true, strafeTilt = true,
-        jumpTilt = true, jumpCameraTilt = true }
-    local SPRING_MODS = {
-        bob = { names = BOB_SPRINGS },
-        wall = { names = { wallTouchTilt = true }, zero = true },
-        recoil = { names = { recoilPos = true, recoilRot = true, cameraRecoil = true }, zero = true },
-        sway = { names = { sway = true }, zero = true },
-    }
-    local noSway = DCUI.Flags["Weapon.Weapon Mods.No Sway"]
-    SPRING_MODS.sway.on = function() return noSway and noSway.value end
-    SPRING_MODS.bob.on = function() return noBob.value end
-    SPRING_MODS.wall.on = function() return noWall.value end
-    SPRING_MODS.recoil.on = function() return noRecoil.value and recoilPct.value > 0 end
-
-    local function findSprings(springsNode, names)
-        local outer, nOuter
-        if springsNode then outer, nOuter = nodesOf(springsNode) end
-        if not outer then return nil end
-        local list = {}
-        for i = 0, nOuter - 1 do
-            local inner, nInner = nodesOf(outer + i * 32)
-            if inner and not names[keyAt(outer + i * 32) or ""] then inner = nil end
-            if inner then
-                for j = 0, nInner - 1 do
-                    local a = inner + j * 32
-                    if keyAt(a) == "Damping" then
-                        local okR, m = pcall(memory_read, "double", a + 288)
-                        if okR and (m == 5 or m == 15) and keyAt(a + 288) == "Mass"
-                            and keyAt(a + 384) == "Speed" and keyAt(a + 352) == "Position" and keyAt(a + 480) == "Target"
-                            and keyAt(a + 160) == "Velocity" then
-                            local okS, sp = pcall(memory_read, "double", a + 384)
-                            local okF, f = pcall(memory_read, "double", a + 416)
-                            local okD, d = pcall(memory_read, "double", a)
-                            list[#list + 1] = { a = a, orig = (okS and sp and sp > 0) and sp or 4,
-                                force = okF and f or nil, damping = okD and d or nil }
-                        end
-                        break
-                    end
-                end
-            end
-        end
-        return #list > 0 and list or nil
-    end
-    local function freezeSprings(list, zero)
-        for _, p in ipairs(list or {}) do
-            if keyAt(p.a + 384) == "Speed" then
-                pcall(memory_write, "double", p.a + 384, 0)
-                for i = 0, 8, 4 do
-                    local okT, v = pcall(memory_read, "float", p.a + 480 + i)
-                    pcall(memory_write, "float", p.a + 352 + i, (not zero and okT and v) or 0)
-                    pcall(memory_write, "float", p.a + 160 + i, 0)
-                end
-            end
-        end
-    end
-    local function scaleSprings(list, k)
-        for _, p in ipairs(list or {}) do
-            if p.force and p.damping and keyAt(p.a + 416) == "Force" and keyAt(p.a) == "Damping" then
-                pcall(memory_write, "double", p.a + 416, p.force / (k * k))
-                pcall(memory_write, "double", p.a, p.damping / k)
-            end
-        end
-    end
-    local function releaseSprings(list)
-        for _, p in ipairs(list or {}) do
-            local okR, cur = pcall(memory_read, "double", p.a + 384)
-            if okR and cur == 0 and keyAt(p.a + 384) == "Speed" then pcall(memory_write, "double", p.a + 384, p.orig) end
-            if p.force and keyAt(p.a + 416) == "Force" then pcall(memory_write, "double", p.a + 416, p.force) end
-            if p.damping and keyAt(p.a) == "Damping" then pcall(memory_write, "double", p.a, p.damping) end
-        end
-    end
-    local appliedPct = nil
-    local function applySprings(kind)
-        local list = frozen[kind]
-        applied[kind] = list and true or nil
-        if kind == "recoil" then
-            local pct = recoilPct.value
-            appliedPct = pct
-            if pct < 100 then scaleSprings(list, max(0.1, 1 - pct / 100)) return end
-        end
-        freezeSprings(list, SPRING_MODS[kind].zero)
-    end
-
-    local aimKey = nil
-    local seeds = {}
-    local function addSeed(a)
-        local bucket = math.floor(a / 0x8000000)
-        for i, sd in ipairs(seeds) do
-            if math.floor(sd / 0x8000000) == bucket then table.remove(seeds, i) break end
-        end
-        table.insert(seeds, 1, a)
-        if #seeds > 8 then seeds[9] = nil end
-    end
-
-    local function useController(addrs, how, needEquipped)
-        local best, bestScore, bestSprings, count = nil, -1, nil, 0
-        local tied = {}
-        for _, a in ipairs(addrs) do
-            local okM, map, equipped, sn, ours = pcall(mapController, a)
-            if okM and map then
-                count = count + 1
-                addSeed(a)
-                local score = (ours and 2 or 0) + (equipped and 1 or 0)
-                if score > bestScore then best, bestScore, bestSprings, tied = map, score, sn, {} end
-                if score == bestScore then tied[#tied + 1] = { map = map, sn = sn } end
-            end
-        end
-        if #tied > 1 and bestScore >= 2 then
-            local before = {}
-            for i, c in ipairs(tied) do
-                local okF, v = pcall(memory_read, "double", c.map.__frs or 0)
-                before[i] = okF and v or nil
-            end
-            Sleep(0.05)
-            for i, c in ipairs(tied) do
-                local okF, v = pcall(memory_read, "double", c.map.__frs or 0)
-                if c.map.__frs and okF and before[i] and v ~= before[i] then
-                    best, bestSprings = c.map, c.sn
-                    break
-                end
-            end
-        end
-        if bestScore < 2 or not (best and best.AimInSpeed) then return nil end
-        if needEquipped and bestScore < 3 then return nil end
-        ctrlSprings = bestSprings
-        ctrlTracks, best.__tracks = best.__tracks, nil
-        ctrlAimPart, best.__aimPart = best.__aimPart, nil
-        ctrlReloading, best.__reloading = best.__reloading, nil
-        best.__frs = nil
-        for kind, sm in pairs(SPRING_MODS) do
-            frozen[kind] = findSprings(bestSprings, sm.names)
-            if sm.on() then applySprings(kind) end
-        end
-        local aim2 = best.AimInSpeed.a
-        addSeed(aim2)
-        local okK, k = pcall(memory_read, "uintptr", aim2 + 16)
-        aimKey = okK and k or nil
-        return best
-    end
-
-    local function findController()
-        local ok, nodes = pcall(getgc, { "AimInSpeed" })
-        if not ok or type(nodes) ~= "table" then return nil end
-        local addrs = {}
-        for _, n in ipairs(nodes) do
-            if n.key == "AimInSpeed" and n.addr and n.type == "number" then addrs[#addrs + 1] = n.addr end
-        end
-        return useController(addrs, "scan")
-    end
-
-    local NEAR_CHUNK, NEAR_RANGE = 0x100000, 64 * 1024 * 1024
-    local function findNear(needEquipped)
-        if not aimKey or #seeds == 0 then return nil end
-        local pat = string.pack("<I8", aimKey)
-        local reads = 0
-        for _, base in ipairs({ table.unpack(seeds) }) do
-            local hits = {}
-            local lo = base - NEAR_RANGE
-            for start = lo, base + NEAR_RANGE - 1, NEAR_CHUNK do
-                local okR, raw = pcall(memory_read, "buffer", start, NEAR_CHUNK)
-                reads = reads + 1
-                if okR and raw then
-                    local at = 1
-                    while true do
-                        local q = raw:find(pat, at, true)
-                        if not q then break end
-                        local a = start + q - 1 - 16
-                        if a % 16 == 0 then hits[#hits + 1] = a end
-                        at = q + 1
-                    end
-                end
-                if reads % 8 == 0 then Sleep(0.001) end
-            end
-            if #hits > 0 then
-                local found = useController(hits, "near", needEquipped)
-                if found then return found end
-            end
-        end
-        return nil
-    end
-
-    local function wantValue(name, base)
-        if name == "AimInSpeed" or name == "AimOutSpeed" then return 0.03 end
-        if name == "FireModeIndex" then return 99 end
-        if name == "RecoilPatternRecoverySpeed" then return 0 end
-        if name == "FireRate" then
-            local m = frMult.value
-            return base < 1 and base / m or base * m
-        end
-        return 0
-    end
-
-    local VIEW_POS, viewBase = 52, {}
-    local function viewRead(ud)
-        local okH, head = pcall(memory_read, "buffer", ud, 16)
-        if not okH or not head or #head < 16 or (head:byte(1) ~= 8 and head:byte(2) ~= 8)
-            or string.unpack("<I4", head, 5) ~= 48 then return nil end
-        local okP, p = pcall(memory_read, "buffer", ud + VIEW_POS, 12)
-        if not okP or not p or #p < 12 then return nil end
-        local x, y, z = string.unpack("<fff", p)
-        if x ~= x or y ~= y or z ~= z or abs(x) > 50 or abs(y) > 50 or abs(z) > 50 then return nil end
-        return { x, y, z }
-    end
-    local function viewSame(a, b)
-        for i = 1, 3 do if abs(a[i] - b[i]) > 1e-4 then return false end end
-        return true
-    end
-    local function viewWrite(ud, v)
-        for i = 1, 3 do pcall(memory_write, "float", ud + VIEW_POS + (i - 1) * 4, v[i]) end
-    end
-    local function guardView(f)
-        if not slotIs(f.a, "weaponOffSet") then return false end
-        local okN, node = pcall(memory_read, "buffer", f.a, 16)
-        if not okN or not node or #node < 16 then return true end
-        local ud, _, tag = string.unpack("<I8I4I4", node)
-        local cur = tag == 8 and viewRead(ud)
-        if not cur then return true end
-        local e = viewBase[ud]
-        if not e or not viewSame(cur, e.wrote) then
-            e = { orig = cur }
-            viewBase[ud] = e
-        end
-        local g = DCUI.GunPos
-        local want = { e.orig[1] + g.x.value, e.orig[2] + g.y.value, e.orig[3] + g.z.value }
-        if not viewSame(cur, want) then viewWrite(ud, want) end
-        e.wrote = want
-        return true
-    end
-    local function restoreView()
-        for ud, e in pairs(viewBase) do
-            local cur = viewRead(ud)
-            if cur and viewSame(cur, e.wrote) then viewWrite(ud, e.orig) end
-            viewBase[ud] = nil
-        end
-    end
-    local wake = false
-    DCUI:AddHud(function()
-        local f, g = ctrl and ctrl.weaponOffSet, DCUI.GunPos
-        if not (f and g and g.z and g.on.value) or DCUI.Boot then return end
-        local okN, node = pcall(memory_read, "buffer", f.a, 16)
-        if not okN or not node or #node < 16 then return end
-        local ud, _, tag = string.unpack("<I8I4I4", node)
-        local e = tag == 8 and viewBase[ud]
-        if e and e.wrote then
-            local okP, p = pcall(memory_read, "buffer", ud + VIEW_POS, 12)
-            if okP and p and #p >= 12 then
-                local x, y, z = string.unpack("<fff", p)
-                local w = e.wrote
-                if abs(x - w[1]) <= 1e-4 and abs(y - w[2]) <= 1e-4 and abs(z - w[3]) <= 1e-4
-                    and abs(w[1] - e.orig[1] - g.x.value) <= 1e-4 and abs(w[2] - e.orig[2] - g.y.value) <= 1e-4
-                    and abs(w[3] - e.orig[3] - g.z.value) <= 1e-4 then return end
-            end
-        end
-        if guardView(f) == false then wake = true end
-    end)
-    DCUI.GunPosApply = function()
-        local f, g = ctrl and ctrl.weaponOffSet, DCUI.GunPos
-        if f and g and g.z and g.on.value then guardView(f) end
-    end
-    local function guard(name)
-        local f = ctrl and ctrl[name]
-        if not f then return true end
-        if name == "weaponOffSet" then return guardView(f) end
-        if name == "Bullets" then return slotIs(f.a, name) end
-        if not slotIs(f.a, name) then return false end
-        local okR, cur = pcall(memory_read, "double", f.a)
-        if not okR then return true end
-        if f.wrote == nil or abs(cur - f.wrote) > 1e-6 then f.base = cur end
-        local want = wantValue(name, f.base)
-        if abs(cur - want) > 1e-6 then pcall(memory_write, "double", f.a, want) end
-        f.wrote = want
-        return true
-    end
-    local function restore(kind, keep)
-        if kind == "view" then restoreView() return end
-        if applied[kind] then releaseSprings(frozen[kind]); applied[kind] = nil end
-        if not ctrl then return end
-        for _, name in ipairs(FIELDS[kind]) do
-            local f = not (keep and keep[name]) and ctrl[name]
-            if f and f.base and f.wrote and keyAt(f.a) == name then
-                local okR, cur = pcall(memory_read, "double", f.a)
-                if okR and abs(cur - f.wrote) <= 1e-6 then pcall(memory_write, "double", f.a, f.base) end
-            end
-            if f then f.base, f.wrote = nil, nil end
-        end
-    end
-    DCUI.OnUnload = DCUI.OnUnload or {}
-    DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
-        if not DCUI.serverLeft then
-            restore("ads"); restore("bob"); restore("rate"); restore("mode"); restore("rec")
-            restore("wall"); restore("recoil"); restore("sway"); restore("bolt"); restore("view")
-        end
-    end
-
-    local heldAddr, heldMode = 0, nil
-    local eqObj, eqAt, eqChar = nil, 0, nil
-    local function held(ch)
-        local okT, item = pcall(function()
-            local now = os.clock()
-            if ch ~= eqChar or now - eqAt > 30 or (not eqObj and now - eqAt > 5) then
-                eqAt, eqChar = now, ch
-                lpRef = lpRef or Svc("Players").LocalPlayer
-                eqObj = Svc("ReplicatedStorage").Players[lpRef.Name].Status.GameplayVariables.EquippedTool
-            end
-            return eqObj.Value
-        end)
-        if not okT then eqObj = nil end
-        local okI, a = pcall(function() return okT and item and item.Address or 0 end)
-        a = okI and a or 0
-        if a ~= heldAddr then
-            heldAddr = a
-            local okA, m = pcall(function() return item and Attr(item, "FireMode") end)
-            heldMode = okA and m or nil
-        end
-        return heldAddr, heldMode
-    end
-    local ctrlChar = nil
-    local bootScanned = false
-    local rescanAt = nil
-    local fullScanOnEquip = false
-    local rescanTries = 0
-    local on = { ads = false, bob = false, rate = false, mode = false, rec = false, wall = false, recoil = false, bolt = false, kick = false }
-    local noBolt = DCUI.Flags["Weapon.Weapon Mods.Instant Bolt"]
-    local GUN = { Auto = true, Semi = true, ["Bolt Action"] = true, Double = true }
-    local animSeen, animDone = {}, nil
-    local animBolt = false
-
-    local function boltKept()
-        if not (animBolt and animDone and ctrlTracks) then return false end
-        local okP, t = pcall(memory_read, "uintptr", ctrlTracks)
-        return okP and t == animDone
-    end
-    local function stopFireAnim(mode)
-        if not (ctrlTracks and GUN[mode]) then animSeen = {} return end
-        if mode == "Bolt Action" and not on.bolt then return end
-        if animDone then
-            local okD, cur = pcall(memory_read, "uintptr", ctrlTracks)
-            if okD and cur == animDone then return end
-        end
-        if keyAt(ctrlTracks) ~= "clientAnimationTracks" then return end
-        local okT, tt = pcall(memory_read, "int", ctrlTracks + 12)
-        local okP, t = pcall(memory_read, "uintptr", ctrlTracks)
-        if not (okT and tt == 6 and okP and t and t > 0x10000) then return end
-        local n = tableSize(t)
-        local arr = n and nodeArray(t, n)
-        if not arr then return end
-        local stable = animSeen.t == t and animSeen.arr == arr and animSeen.n == n
-        animSeen = { t = t, arr = arr, n = n }
-        if not stable or animDone == t then return end
-        local use
-        for j = 0, n - 1 do
-            local a = arr + j * 32
-            local k = keyAt(a)
-            if k == "Stab" or k == "UseAlt" then return end
-            if k == "Use" then use = a end
-        end
-        if not use then return end
-        local okV, vt = pcall(memory_read, "int", use + 12)
-        if okV and vt == 8 and keyAt(use) == "Use" then
-            pcall(memory_write, "int", use + 12, 0)
-        end
-        animDone, animBolt = t, mode == "Bolt Action"
-    end
-
-    DCUI.Loop("weapon mods", function()
-        while not DCUI.dead do
-            local okPass, errPass = pcall(function()
-                local ch = nil
-                local function curChar() ch = ch or charAddr() return ch end
-                local ha, hm = 0, nil
-                if fauto.value or noBolt.value or noAnim.value or animBolt or rescanAt or fullScanOnEquip then
-                    ha, hm = held(curChar())
-                end
-                local bolt = hm == "Bolt Action"
-                local want = { ads = iads.value, bob = noBob.value, rate = fr.value,
-                    mode = fauto.value and not bolt, bolt = (noBolt.value or boltKept()) and bolt,
-                    rec = irec.value, wall = noWall.value, sway = noSway and noSway.value,
-                    recoil = SPRING_MODS.recoil.on(), kick = noAnim.value,
-                    view = DCUI.GunPos ~= nil and DCUI.GunPos.on.value,
-                    shots = DCUI.ShotTracers ~= nil and DCUI.ShotTracers.on ~= nil and DCUI.ShotTracers.on.value }
-                local any, inUse = false, {}
-                for kind, v in pairs(want) do
-                    if v then any = true; for _, name in ipairs(FIELDS[kind]) do inUse[name] = true end end
-                end
-                local wasOn = false
-                for _, v in pairs(on) do wasOn = wasOn or v end
-                if ctrl and not DCUI.Boot and (any or wasOn) then
-                    local alive = curChar() == ctrlChar
-                    if alive then
-                        for kind, v in pairs(want) do
-                            if v then for _, name in ipairs(FIELDS[kind]) do
-                                if not guard(name) then alive = false end
-                            end end
-                        end
-                    end
-                    if not alive then
-                        ctrl, frozen, applied, appliedPct = nil, {}, {}, nil
-                        animSeen, animDone, animBolt = {}, nil, false
-                        rescanAt, rescanTries, fullScanOnEquip = os.clock() + (curChar() == ctrlChar and 0 or 0.5), 0, false
-                    end
-                end
-                local triedNear = false
-                for kind, v in pairs(want) do
-                    if on[kind] and not v then restore(kind, inUse) end
-                    if v and not on[kind] and SPRING_MODS[kind] and ctrl and frozen[kind] then applySprings(kind) end
-                    if v and not on[kind] and not ctrl and not DCUI.Boot and not rescanAt and not fullScanOnEquip and not triedNear then
-                        triedNear = true
-                        ctrl = findNear()
-                        if ctrl then ctrlChar = charAddr() end
-                    end
-                    if v and kind == "recoil" and frozen.recoil and appliedPct ~= recoilPct.value then
-                        releaseSprings(frozen.recoil); applySprings("recoil")
-                    end
-                    on[kind] = v
-                end
-                if ctrl and noAnim.value and not DCUI.Boot then stopFireAnim(hm) end
-                if rescanAt and not ctrl and not DCUI.Boot and os.clock() >= rescanAt then
-                    local anyCtrl = noAnim.value or want.ads or want.bob or want.rate or want.mode
-                        or want.bolt or want.rec or want.wall or want.recoil or want.view or want.shots or (noBolt and noBolt.value)
-                    if not anyCtrl then rescanAt = nil
-                    elseif curChar() == 0 or ha == 0 then rescanAt = os.clock() + 0.25
-                    else
-                        rescanAt = nil
-                        rescanTries = rescanTries + 1
-                        ctrl = findNear(true)
-                        if not ctrl and rescanTries < 15 then rescanAt = os.clock() + 1
-                        elseif not ctrl then fullScanOnEquip = 0 end
-                        ctrlChar = charAddr()
-                    end
-                end
-                if DCUI.Boot and not bootScanned and not ctrl and curChar() ~= 0 then
-                    bootScanned = true
-                    local a = held(curChar())
-                    if a ~= 0 then ctrl = findController(); ctrlChar = curChar() end
-                    if not ctrl then fullScanOnEquip = a end
-                elseif fullScanOnEquip and not ctrl and not DCUI.Boot and ha ~= 0 and ha ~= fullScanOnEquip then
-                    ctrl = findController()
-                    ctrlChar = charAddr()
-                    if ctrl then fullScanOnEquip = false
-                    else fullScanOnEquip = ha end
-                elseif fullScanOnEquip and ctrl then
-                    fullScanOnEquip = false
-                end
-            end)
-            if not okPass then DCUI.Crumb("wm err: " .. tostring(errPass):sub(1, 150)) end
-            for _ = 1, 10 do
-                if wake then break end
-                Sleep(0.05)
-            end
-            wake = false
-        end
-    end)
-end)()
-
-print("[DeltaCore V6] part 3/4 loaded — aimbot/weapon mods/target hud")
-
--- ═══════════════════════════════════════════════════════════════════════
--- Часть 4/4 — Финальная
--- ESP + Inventory View + Server Inv + Skin Changer + Quest Tracker +
--- Camera + Movement + Alerts + Hit Log + UI-телеметрия HUD + Autoload
--- ═══════════════════════════════════════════════════════════════════════
-
-local vis = win:Tab("Visuals")
-local combat = win:Tab("Combat")
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ UI-телеметрия HUD (новый) — читает Vital/Protection/Stats/Enemies
--- ═══════════════════════════════════════════════════════════════════════
-;(function()
-    local teleSec = vis:Section("Telemetry HUD", "Left")
-    local teleOn = teleSec:Toggle("Show Telemetry", false, nil, "Показывает VitalSigns/Protection/статы оружия")
-    local teleVital = teleSec:Toggle("Vital Signs", true, nil, "Health/Hunger/Hydration/Radiation/Sanity/Speed"):DependsOn(teleOn)
-    local teleProt  = teleSec:Toggle("Protection", true, nil, "Burn/Electricity/Explosion/Melee/Projectile/Radiation"):DependsOn(teleOn)
-    local teleStats = teleSec:Toggle("Weapon Stats", true, nil, "Damage/ArmorPen/MuzzleVelocity/..."):DependsOn(teleOn)
-    local teleEnemies = teleSec:Toggle("Enemies Track", true, nil, "GodMode/Invisible/Premium/Positions (LastVerifiedPos)"):DependsOn(teleOn)
-    local teleEnemiesAll = teleSec:Toggle("Show All Enemies", false, nil, "Показать всех, не только подозрительных"):DependsOn(teleEnemies)
-
-    DCUI:AddHud(function(now)
-        if not teleOn.value or DCUI.Boot then return end
-        local vp = ctx.vp
-        if not vp then return end
-        local x, y = DCUI.HudPlace("telemetry", 12, 40, 240, 200)
-        local rowH = FS + 3
-
-        if teleVital.value and DCUI.Vital then
-            local v = DCUI.Vital
-            local rows = {}
-            for _, k in ipairs({ "Health", "Hunger", "Hydration", "Radiation", "Sanity", "Speed" }) do
-                if v[k] ~= nil then rows[#rows + 1] = string.format("%s: %s", k, tostring(v[k])) end
-            end
-            if #rows > 0 then
-                local h = 22 + #rows * rowH + 4
-                Box3(x, y, 240, h, T.Border, T.Bg, Z.note)
-                Txt("Vital Signs", x + 6, y + 4, T.Accent, Z.note + 1)
-                for i, r in ipairs(rows) do Txt(r, x + 6, y + 22 + (i - 1) * rowH, T.Text, Z.note + 1) end
-                y = y + h + 6
-            end
-        end
-
-        if teleProt.value and DCUI.Protection then
-            local p = DCUI.Protection
-            local rows = {}
-            for _, k in ipairs({ "Burn", "Electricity", "Explosion", "Melee", "Projectile", "Radiation" }) do
-                if p[k] ~= nil then rows[#rows + 1] = string.format("%s: %s", k, tostring(p[k])) end
-            end
-            if #rows > 0 then
-                local h = 22 + #rows * rowH + 4
-                Box3(x, y, 240, h, T.Border, T.Bg, Z.note)
-                Txt("Protection", x + 6, y + 4, T.Accent, Z.note + 1)
-                for i, r in ipairs(rows) do Txt(r, x + 6, y + 22 + (i - 1) * rowH, T.Text, Z.note + 1) end
-                y = y + h + 6
-            end
-        end
-
-        if teleStats.value and DCUI.Stats then
-            local s = DCUI.Stats
-            local rows = {}
-            for _, k in ipairs({ "Damage", "ArmorPen", "FireRate", "MuzzleVelocity", "Range", "LoadedAmmo", "AmmoType" }) do
-                if s[k] ~= nil then rows[#rows + 1] = string.format("%s: %s", k, tostring(s[k])) end
-            end
-            if #rows > 0 then
-                local h = 22 + #rows * rowH + 4
-                Box3(x, y, 240, h, T.Border, T.Bg, Z.note)
-                Txt("Weapon Stats", x + 6, y + 4, T.Accent, Z.note + 1)
-                for i, r in ipairs(rows) do Txt(r, x + 6, y + 22 + (i - 1) * rowH, T.Text, Z.note + 1) end
-                y = y + h + 6
-            end
-        end
-
-        if teleEnemies.value and DCUI.Enemies then
-            local rows = {}
-            for name, e in pairs(DCUI.Enemies) do
-                local interesting = e.god or e.invisible or e.premium >= 4
-                if interesting or teleEnemiesAll.value then
-                    local flags = {}
-                    if e.god then flags[#flags + 1] = "GOD" end
-                    if e.invisible then flags[#flags + 1] = "INV" end
-                    if e.premium and e.premium >= 4 then flags[#flags + 1] = "PREM" .. e.premium end
-                    local pos = ""
-                    if e.pos then pos = string.format(" (%.0f, %.0f)", e.pos.x, e.pos.z) end
-                    rows[#rows + 1] = string.format("%s %s%s", name, table.concat(flags, ","), pos)
-                end
-            end
-            table.sort(rows)
-            if #rows > 0 then
-                local shown = math.min(#rows, 20)
-                local h = 22 + shown * rowH + 4 + (#rows > shown and rowH or 0)
-                Box3(x, y, 240, h, T.Border, T.Bg, Z.note)
-                Txt("Enemies (" .. #rows .. ")", x + 6, y + 4, T.Warn, Z.note + 1)
-                for i = 1, shown do Txt(rows[i], x + 6, y + 22 + (i - 1) * rowH, T.Text, Z.note + 1) end
-                if #rows > shown then Txt("... +" .. (#rows - shown) .. " more", x + 6, y + 22 + shown * rowH, T.Dim, Z.note + 1) end
-            end
-        end
-    end)
-end)()
-
--- ═══════════════════════════════════════════════════════════════════════
--- ESP (Item / Container / Body / Quest) — переосмысленный item_esp_dev
--- ═══════════════════════════════════════════════════════════════════════
-;(function()
-    local espSec = vis:Section("ESP", "Right")
-    local lootOn = espSec:Toggle("Loot ESP", false, nil, "Workspace.DroppedItems")
-    local lootDist = espSec:Slider("Loot Distance", 300, 10, 50, 2000):DependsOn(lootOn)
-    local lootFilter = espSec:Textbox("Loot Filter", "", nil, "comma, separated, items"):DependsOn(lootOn)
-    local bodyOn = espSec:Toggle("Body ESP", false, nil, "Workspace.DroppedItems с Humanoid")
-    local bodyDist = espSec:Slider("Body Distance", 300, 10, 50, 2000):DependsOn(bodyOn)
-    local contOn = espSec:Toggle("Container ESP", false, nil, "Workspace.Containers")
-    local contDist = espSec:Slider("Container Distance", 500, 10, 50, 3000):DependsOn(contOn)
-    local contHover = espSec:Toggle("Show Container Contents on Hover", false, nil, "Панель с содержимым при наведении"):DependsOn(contOn)
-    local questOn = espSec:Toggle("Quest ESP", false, nil, "Workspace.QuestItems")
-    local questDist = espSec:Slider("Quest Distance", 300, 10, 50, 2000):DependsOn(questOn)
-    local hitboxOn = espSec:Toggle("Hitbox Increaser", false, nil, "Расширяет hitbox предметов")
-    local hitboxSize = espSec:Slider("Hitbox Size", 15, 1, 5, 50):DependsOn(hitboxOn)
-
-    local ESP = {
-        hitboxCache = setmetatable({}, { __mode = "k" }),
-    }
-    DCUI.ESP = ESP
-
-    local function parseFilter(txt)
-        local set = {}
-        for w in tostring(txt or ""):gmatch("[^,]+") do
-            local t = w:match("^%s*(.-)%s*$"):lower()
-            if t ~= "" then set[t] = true end
-        end
-        return set
-    end
-
-    local function filterOK(set, name)
-        if next(set) == nil then return true end
-        return set[tostring(name):lower()] == true
-    end
-
-    local espPool = setmetatable({}, { __mode = "k" })
-    local function espDraw(kind, idx)
-        local list = espPool[kind]
-        if not list then list = {}; espPool[kind] = list end
-        local e = list[idx]
-        if not e then
-            local ok, d = pcall(Drawing.new, kind)
-            if not ok or not d then return nil end
-            e = { d = d, lastText = "", lastPos = V2(0, 0), lastColor = Color3.new(0, 0, 0) }
-            list[idx] = e
-        end
-        return e
-    end
-    local function espClear(kind, from)
-        local list = espPool[kind]
-        if not list then return end
-        for i = from or 1, #list do
-            local e = list[i]
-            if e and e.d.Visible then e.d.Visible = false end
-        end
-    end
-
-    -- Loot ESP
-    DCUI:AddHud(function(now)
-        if not lootOn.value or DCUI.Boot then espClear("Text", 1); espClear("Circle", 1); return end
-        local ch = LP.Character
-        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-        if not hrp then return end
-        local myPos = hrp.Position
-        local dist = lootDist.value
-        local filt = parseFilter(lootFilter.value)
-        local dropped = WS:FindFirstChild("DroppedItems")
-        if not dropped then return end
-
-        local idx = 1
-        for _, item in ipairs(dropped:GetChildren()) do
-            local part = item:FindFirstChild("Part")
-            if part and part:IsA("BasePart") then
-                local p = part.Position
-                local d = (myPos - p).Magnitude
-                if d <= dist and filterOK(filt, item.Name) then
-                    local cache = ESP.hitboxCache[item]
-                    if hitboxOn.value then
-                        if not cache then
-                            ESP.hitboxCache[item] = { origSize = part.Size, origTrans = part.Transparency, applied = 0 }
-                            cache = ESP.hitboxCache[item]
-                        end
-                        if cache.applied ~= hitboxSize.value then
-                            pcall(function()
-                                part.Size = V3(hitboxSize.value, hitboxSize.value, hitboxSize.value)
-                                part.CanCollide = false
-                                part.Transparency = 0.8
-                            end)
-                            cache.applied = hitboxSize.value
-                        end
-                    elseif cache and cache.applied > 0 then
-                        pcall(function()
-                            if part.Parent then
-                                part.Size = cache.origSize
-                                part.Transparency = cache.origTrans
-                            end
-                        end)
-                        cache.applied = 0
-                    end
-
-                    local sp, vis = WorldToScreen(p)
-                    if vis then
-                        local t = espDraw("Text", idx)
-                        local c = espDraw("Circle", idx)
-                        if t and c then
-                            local label = item.Name .. " [" .. floor(d) .. "m]"
-                            if t.lastText ~= label then t.d.Text = label; t.lastText = label end
-                            local tp = V2(sp.X, sp.Y + 8)
-                            if t.lastPos.X ~= tp.X or t.lastPos.Y ~= tp.Y then t.d.Position = tp; t.lastPos = tp end
-                            t.d.Size = 16; t.d.Center = true; t.d.Outline = true; t.d.Font = 1
-                            t.d.Color = T.Ok; t.d.Visible = true
-                            if c.lastPos.X ~= sp.X or c.lastPos.Y ~= sp.Y then c.d.Position = sp; c.lastPos = sp end
-                            c.d.Radius = 3; c.d.NumSides = 12; c.d.Thickness = 1; c.d.Color = T.Ok; c.d.Visible = true
-                        end
-                        idx = idx + 1
-                    end
-                end
-            end
-        end
-        espClear("Text", idx); espClear("Circle", idx)
-    end)
-
-    -- Body ESP
-    DCUI:AddHud(function(now)
-        if not bodyOn.value or DCUI.Boot then return end
-        local ch = LP.Character
-        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-        if not hrp then return end
-        local myPos = hrp.Position
-        local dist = bodyDist.value
-        local dropped = WS:FindFirstChild("DroppedItems")
-        if not dropped then return end
-
-        local idx = 1
-        for _, item in ipairs(dropped:GetChildren()) do
-            if item:FindFirstChildOfClass("Humanoid") then
-                local part = item:FindFirstChild("HumanoidRootPart")
-                    or item:FindFirstChild("Torso")
-                    or item:FindFirstChild("UpperTorso")
-                    or item:FindFirstChildWhichIsA("BasePart")
-                if part then
-                    local p = part.Position
-                    local d = (myPos - p).Magnitude
-                    if d <= dist then
-                        local sp, vis = WorldToScreen(p)
-                        if vis then
-                            local t = espDraw("Text", 100 + idx)
-                            local c = espDraw("Circle", 100 + idx)
-                            if t and c then
-                                local label = item.Name .. " [" .. floor(d) .. "m]"
-                                if t.lastText ~= label then t.d.Text = label; t.lastText = label end
-                                local tp = V2(sp.X, sp.Y + 10)
-                                if t.lastPos.X ~= tp.X or t.lastPos.Y ~= tp.Y then t.d.Position = tp; t.lastPos = tp end
-                                t.d.Size = 15; t.d.Center = true; t.d.Outline = true; t.d.Font = 1
-                                t.d.Color = RGB(180, 0, 180); t.d.Visible = true
-                                if c.lastPos.X ~= sp.X or c.lastPos.Y ~= sp.Y then c.d.Position = sp; c.lastPos = sp end
-                                c.d.Radius = 4; c.d.NumSides = 12; c.d.Color = RGB(180, 0, 180); c.d.Visible = true
-                            end
-                            idx = idx + 1
-                        end
-                    end
-                end
-            end
-        end
-        espClear("Text", 100 + idx); espClear("Circle", 100 + idx)
-    end)
-
-    -- Container ESP
-    DCUI:AddHud(function(now)
-        if not contOn.value or DCUI.Boot then return end
-        local ch = LP.Character
-        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-        if not hrp then return end
-        local myPos = hrp.Position
-        local dist = contDist.value
-        local containers = WS:FindFirstChild("Containers")
-        if not containers then return end
-        local mouse = ctx.mouse
-        local mX, mY = mouse and mouse.X or 0, mouse and mouse.Y or 0
-        local hoverRadius = 30
-        local hoverBest, hoverBestD = nil, hoverRadius * hoverRadius
-
-        local idx = 1
-        for _, item in ipairs(containers:GetChildren()) do
-            local part
-            if item:IsA("Model") then
-                part = item.PrimaryPart or item:FindFirstChild("Part") or item:FindFirstChildWhichIsA("BasePart")
-            elseif item:IsA("BasePart") then part = item end
-            if part then
-                local p = part.Position
-                local d = (myPos - p).Magnitude
-                if d <= dist then
-                    local sp, vis = WorldToScreen(p)
-                    if vis then
-                        local t = espDraw("Text", 200 + idx)
-                        local c = espDraw("Circle", 200 + idx)
-                        if t and c then
-                            local label = item.Name .. " [" .. floor(d) .. "m]"
-                            if t.lastText ~= label then t.d.Text = label; t.lastText = label end
-                            local tp = V2(sp.X, sp.Y + 10)
-                            if t.lastPos.X ~= tp.X or t.lastPos.Y ~= tp.Y then t.d.Position = tp; t.lastPos = tp end
-                            t.d.Size = 15; t.d.Center = true; t.d.Outline = true; t.d.Font = 1
-                            t.d.Color = RGB(200, 50, 50); t.d.Visible = true
-                            if c.lastPos.X ~= sp.X or c.lastPos.Y ~= sp.Y then c.d.Position = sp; c.lastPos = sp end
-                            c.d.Radius = 4; c.d.NumSides = 12; c.d.Color = RGB(200, 50, 50); c.d.Visible = true
-                        end
-                        if contHover.value then
-                            local dx, dy = mX - sp.X, mY - sp.Y
-                            local dd = dx * dx + dy * dy
-                            if dd < hoverBestD then hoverBest, hoverBestD = item, dd end
-                        end
-                        idx = idx + 1
-                    end
-                end
-            end
-        end
-        espClear("Text", 200 + idx); espClear("Circle", 200 + idx)
-
-        if contHover.value and hoverBest then
-            local inv = hoverBest:FindFirstChild("Inventory")
-            local items = {}
-            if inv then for _, c in ipairs(inv:GetChildren()) do items[#items + 1] = c.Name end end
-            if #items == 0 then items = { "(пусто)" } end
-            local w, rowH = 220, 16
-            local h = 22 + #items * rowH + 4
-            local x = mX + 20
-            local y = mY + 16
-            Box3(x, y, w, h, T.Border, T.Bg, Z.note)
-            Txt(hoverBest.Name, x + 8, y + 4, T.Accent, Z.note + 1)
-            for i, nm in ipairs(items) do
-                Txt("• " .. nm, x + 8, y + 20 + (i - 1) * rowH, T.Text, Z.note + 1)
-            end
-        end
-    end)
-
-    -- Quest ESP
-    DCUI:AddHud(function(now)
-        if not questOn.value or DCUI.Boot then return end
-        local ch = LP.Character
-        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-        if not hrp then return end
-        local myPos = hrp.Position
-        local dist = questDist.value
-        local items = WS:FindFirstChild("QuestItems")
-        if not items then return end
-
-        local idx = 1
-        for _, item in ipairs(items:GetChildren()) do
-            local part = item:FindFirstChildWhichIsA("BasePart")
-            if part and part.Transparency < 1 then
-                local p = part.Position
-                local d = (myPos - p).Magnitude
-                if d <= dist then
-                    local sp, vis = WorldToScreen(p)
-                    if vis then
-                        local t = espDraw("Text", 300 + idx)
-                        local c = espDraw("Circle", 300 + idx)
-                        if t and c then
-                            local label = item.Name .. " [" .. floor(d) .. "m]"
-                            if t.lastText ~= label then t.d.Text = label; t.lastText = label end
-                            local tp = V2(sp.X, sp.Y + 8)
-                            if t.lastPos.X ~= tp.X or t.lastPos.Y ~= tp.Y then t.d.Position = tp; t.lastPos = tp end
-                            t.d.Size = 16; t.d.Center = true; t.d.Outline = true; t.d.Font = 1
-                            t.d.Color = T.Accent; t.d.Visible = true
-                            if c.lastPos.X ~= sp.X or c.lastPos.Y ~= sp.Y then c.d.Position = sp; c.lastPos = sp end
-                            c.d.Radius = 3; c.d.NumSides = 12; c.d.Color = T.Accent; c.d.Visible = true
-                        end
-                        idx = idx + 1
-                    end
-                end
-            end
-        end
-        espClear("Text", 300 + idx); espClear("Circle", 300 + idx)
-    end)
-end)()
-
--- ═══════════════════════════════════════════════════════════════════════
--- Inventory View (под прицелом) + Server Inventory View
--- ═══════════════════════════════════════════════════════════════════════
-local invSec = combat:Section("Inventory View", "Right")
-local invOn = invSec:Toggle("Inventory View", false, function(v) DCUI.InvViewOn = v end, "Инвентарь игрока под прицелом")
-local invDist = invSec:Slider("Max Distance", 200, 5, 10, 1000):DependsOn(invOn)
-
-local INV_CACHE = { name = nil, rows = nil, recent = {} }
-
-local function walkInv(folder, depth, out, budget)
-    if depth > 4 or budget.left <= 0 then return 0 end
-    local ok, kids = pcall(folder.GetChildren, folder)
-    if not ok then return 0 end
-    local added = 0
-    for _, item in ipairs(kids) do
-        if budget.left <= 0 then break end
-        budget.left = budget.left - 1
-        local sub = item:FindFirstChild("Inventory")
-        if sub then
-            local at = #out + 1
-            out[at] = { text = item.Name, depth = depth, head = true }
-            local got = walkInv(sub, depth + 1, out, budget)
-            if got == 0 then out[at] = nil else added = added + 1 + got end
-        else
-            local amt = tonumber(Attr(item, "Amount"))
-            local suffix = (amt and amt > 1) and (" x" .. amt) or ""
-            out[#out + 1] = { text = (depth > 0 and "- " or "") .. item.Name .. suffix, depth = depth }
-            added = added + 1
-        end
-    end
-    return added
 end
 
-DCUI.Loop("inventory view", function()
+local function wRestore(sv)
+    if not World.live(sv.group, sv.base) then DCUI.Log.event("world restore skipped " .. sv.group) return end
+    DCUI.Log.event("world restore " .. sv.group)
+    if sv.once then
+        local okR, cur = pcall(wReadField, sv.base, sv.off, sv.kind)
+        if okR and not wSame(cur, sv.wrote) then return end
+    end
+    pcall(wWriteField, sv.base, sv.off, sv.kind, sv.orig)
+    if sv.relight then World.needRelight = true end
+end
+local function wRestoreAll(bases)
+    for key, sv in pairs(World.saved) do
+        if not bases or bases[sv.group] == sv.base then wRestore(sv) end
+        World.saved[key] = nil
+    end
+end
+
+DCUI.Loop("world", function()
     while not DCUI.dead do
-        if not DCUI.Boot and invOn.value then
-            local th = DCUI.TargetHud
-            local cur = th and th.cur
-            local now = os.clock()
-            if cur and cur.name ~= INV_CACHE.name then
-                local r = INV_CACHE.recent[cur.name]
-                if r and now - r.at < 3 then
-                    INV_CACHE.name, INV_CACHE.rows = cur.name, r.rows
-                elseif DCUI.TargetsStale() then
-                    -- skip
-                else
-                    local ok, node = pcall(DCUI.PD.inventory, cur.name)
-                    if ok and node then
-                        local rows = {}
-                        walkInv(node, 0, rows, { left = 80 })
-                        INV_CACHE.name, INV_CACHE.rows = cur.name, rows
-                        INV_CACHE.recent[cur.name] = { rows = rows, at = now }
-                        for n, e in pairs(INV_CACHE.recent) do if now - e.at > 3 then INV_CACHE.recent[n] = nil end end
+        if not DCUI.Boot and World.ok and (next(World.saved) or wAnyOn()) then
+            local bases = wBases
+            do
+                local want = wDesired()
+                for key, sv in pairs(World.saved) do
+                    local w = want[key]
+                    if not w or bases[w[1]] ~= sv.base then
+                        if bases[sv.group] == sv.base then wRestore(sv) end
+                        World.saved[key] = nil
                     end
                 end
-            elseif not cur then
-                INV_CACHE.name, INV_CACHE.rows = nil, nil
+                for key, w in pairs(want) do
+                    local base = bases[w[1]]
+                    if base and w[2] then
+                        if not World.saved[key] then
+                            local okR, orig = pcall(wReadField, base, w[2], w[3])
+                            if okR and key == "Water" and wSame(orig, w[4]) then
+                                orig = { 50 / 255, 74 / 255, 72 / 255 }
+                            end
+                            if okR then World.saved[key] = { group = w[1], base = base, off = w[2], kind = w[3], orig = orig } end
+                        end
+                        local sv = World.saved[key]
+                        local write = sv and (not w[5] or sv.wrote == nil or not wSame(sv.wrote, w[4]))
+                        local nowT = tick()
+                        if sv and not write and w[5] == "guard" and not sv.yielded and nowT >= (sv.checkAt or 0) then
+                            sv.checkAt = nowT + (w[6] or 0)
+                            local okC, cur = pcall(wReadField, base, w[2], w[3])
+                            write = okC and not wSame(cur, w[4])
+                            if write and w[8] then sv.orig, sv.yielded, write = cur, true, false end
+                            if write and not w[7] then sv.orig = cur end
+                        end
+                        if write and World.live(w[1], base) then
+                            DCUI.Log.event("world write " .. key)
+                            pcall(wWriteField, base, w[2], w[3], w[4])
+                            sv.wrote, sv.once = w[4], w[5] == true
+                            if w[9] then sv.relight, World.needRelight = true, true end
+                        end
+                    end
+                end
             end
-        else
-            INV_CACHE.name, INV_CACHE.rows = nil, nil
+        elseif not World.ok and not World.warned and World.msg ~= "offsets still loading" and wAnyOn() then
+            World.warned = true
+            DCUI:Notify("World", "Overrides are off: " .. World.msg, 6, "warning")
         end
+        if World.needRelight then World.relightNow() end
         Sleep(0.05)
     end
-end)
-
-DCUI:AddHud(function()
-    if DCUI.Boot or not invOn.value or not ctx.vp then return end
-    local th = DCUI.TargetHud
-    local cur = th and th.cur
-    local rows, name = INV_CACHE.rows, INV_CACHE.name
-    if not cur or cur.name ~= name then rows = nil end
-    if not rows then return end
-    local vp = ctx.vp
-    local rowH = FS + 3
-    local w = max(160, TW(name) + 16)
-    for _, r in ipairs(rows) do w = max(w, TW(r.text) + 16 + (r.depth or 0) * 14) end
-    local h = 26 + max(#rows, 1) * rowH + 4
-    local x, y = DCUI.HudPlace("invview", vp.X - w - 12, 200, w, h)
-    Box3(x, y, w, h, T.Border, T.Bg, Z.box)
-    Rect(x, y, w, 1, T.Accent, Z.boxC)
-    Txt(name, x + 8, y + 4, T.Text, Z.boxT)
-    Line(x + 1, y + 21, x + w - 1, y + 21, T.Border, Z.boxC)
-    for i, r in ipairs(rows) do
-        local ry = y + 26 + (i - 1) * rowH
-        local dx = (r.depth or 0) * 14
-        if r.head then
-            Rect(x + 4 + dx, ry - 1, w - 8 - dx, rowH, T.Row, Z.boxC)
-            Rect(x + 4 + dx, ry - 1, 2, rowH, T.Accent, Z.boxC + 1)
-        end
-        Txt(r.text, x + 8 + dx + (r.head and 2 or 0), ry, T.Text, Z.boxT)
+    if DCUI.serverLeft then World.saved = {}
+    else
+        wRestoreAll(nil)
+        if World.needRelight then World.relightNow() end
     end
 end)
 
--- Server Inventory View (агрегация по всем игрокам)
-local svinvSec = combat:Section("Server Inventory", "Left")
-local svOn = svinvSec:Toggle("Server Inventory", false, nil, "Собирает инвентари всех игроков")
-local svShowHeads = svinvSec:Toggle("Show Names", true, nil, "Показывать имена игроков"):DependsOn(svOn)
+local camSec = vis:Section("Camera", "Right")
+local noVisor = camSec:Toggle("No Visor FX", false, nil, "Removes helmet visor, face shield and gas mask overlays")
 
-local SV = { names = {}, idx = 0, at = -99 }
-DCUI.SV = SV
-
-DCUI.Loop("server inventory", function()
-    while not DCUI.dead do
-        if not DCUI.Boot and svOn.value then
-            local plist = DCUI.PlayerList()
-            local me = LP.Name
-            local order = {}
-            for _, pl in ipairs(plist) do
-                if pl.Name ~= me then order[#order + 1] = pl.Name end
-            end
-            table.sort(order)
-            SV.order = order
-            if #order > 0 and not DCUI.TargetsStale() then
-                SV.idx = SV.idx % #order + 1
-                local who = order[SV.idx]
-                local ok, node = pcall(DCUI.PD.inventory, who)
-                if ok and node then
-                    local counts = {}
-                    local function collect(folder, depth)
-                        if depth > 3 then return end
-                        for _, item in ipairs(folder:GetChildren()) do
-                            local nm = item.Name
-                            counts[nm] = (counts[nm] or 0) + 1
-                            local sub = item:FindFirstChild("Inventory")
-                            if sub then collect(sub, depth + 1) end
-                        end
-                    end
-                    pcall(collect, node, 0)
-                    local items = {}
-                    for nm, n in pairs(counts) do items[#items + 1] = { name = nm, n = n } end
-                    table.sort(items, function(a, b) return a.name < b.name end)
-                    SV.names[who] = { items = items }
-                end
-            end
-            Sleep(0.3)
-        else
-            SV.names, SV.order, SV.idx = {}, nil, 0
-            Sleep(0.25)
-        end
-    end
-end)
-
-DCUI:AddHud(function()
-    if DCUI.Boot or not svOn.value or not ctx.vp then return end
-    local order = SV.order or {}
-    local rows = {}
-    for _, who in ipairs(order) do
-        local e = SV.names[who]
-        if e then
-            if svShowHeads.value then rows[#rows + 1] = { text = who, head = true } end
-            for _, it in ipairs(e.items) do
-                rows[#rows + 1] = { text = "- " .. it.name .. (it.n > 1 and (" x" .. it.n) or "") }
-            end
-        end
-    end
-    if #rows == 0 then return end
-    if #rows > 25 then
-        local trimmed = {}
-        for i = 1, 25 do trimmed[i] = rows[i] end
-        trimmed[#trimmed + 1] = { text = "... +" .. (#rows - 25) .. " more" }
-        rows = trimmed
-    end
-    local vp = ctx.vp
-    local rowH = FS + 3
-    local w = 220
-    for _, r in ipairs(rows) do w = max(w, TW(r.text) + 16) end
-    local h = 26 + #rows * rowH + 4
-    local x, y = DCUI.HudPlace("svinv", 12, 220, w, h)
-    Box3(x, y, w, h, T.Border, T.Bg, Z.box)
-    Rect(x, y, w, 1, T.Accent, Z.boxC)
-    Txt("Server Inventory", x + 8, y + 4, T.Text, Z.boxT)
-    Line(x + 1, y + 21, x + w - 1, y + 21, T.Border, Z.boxC)
-    for i, r in ipairs(rows) do
-        local ry = y + 26 + (i - 1) * rowH
-        if r.head then
-            Rect(x + 4, ry - 1, w - 8, rowH, T.Row, Z.boxC)
-            Rect(x + 4, ry - 1, 2, rowH, T.Accent, Z.boxC + 1)
-            Txt(r.text, x + 10, ry, T.Text, Z.boxT)
-        else
-            Txt(r.text, x + 22, ry, T.Sub, Z.boxT)
-        end
-    end
-end)
-
--- ═══════════════════════════════════════════════════════════════════════
--- Skin Changer (через Remotes.ChangeSkin)
--- ═══════════════════════════════════════════════════════════════════════
 ;(function()
-    local skinSec = combat:Section("Skin Changer", "Right")
-    local skinOn = skinSec:Toggle("Enabled", false, nil, "Меняет скин предметов (только для тебя)")
-    local skinAllParts = skinSec:Toggle("Skin All Parts", true, nil, "Применять скин ко всем частям оружия"):DependsOn(skinOn)
-    local skinPick = skinSec:Dropdown("Skin", { "Default" }, { "Default" }, false, nil, "Скин для применения")
-
-    skinSec:Button("Apply to Equipped", function()
-        local equipped = DCUI.Equipped and DCUI.Equipped.item
-        if not equipped then DCUI:Notify("Skin", "Нет предмета в руках", 3, "warning") return end
-        local ok, res = DCUI.RemoteProxy.changeSkin(nil, skinPick.value[1] or "Default", skinAllParts.value)
-        DCUI:Notify("Skin", "ChangeSkin(" .. tostring(res) .. ")", 3, ok and "success" or "error")
-    end):DependsOn(skinOn)
-
-    DCUI.Loop("skin updater", function()
-        while not DCUI.dead do
-            if not DCUI.Boot and skinOn.value then
-                local me = LP.Name
-                local node = DCUI.PD.inventory(me)
-                if node then
-                    for _, item in ipairs(node:GetChildren()) do
-                        local name = item.Name
-                        local skin = Attr(item, "Skin")
-                        local skinsFolder = Svc("ReplicatedStorage"):FindFirstChild("Skins")
-                        local sFolder = skinsFolder and skinsFolder:FindFirstChild(name)
-                        if sFolder and type(skin) == "string" then
-                            local want = skinPick.value[1]
-                            if want and want ~= "Default" and skin ~= want and sFolder:FindFirstChild(want) then
-                                pcall(function() item:SetAttribute("Skin", want) end)
-                            end
-                        end
-                    end
-                end
-                Sleep(3)
-            else
-                Sleep(0.5)
-            end
-        end
-    end)
-
-    -- Quest Tracker
-    local qtSec = combat:Section("Quest Tracker", "Right")
-    local qtOn = qtSec:Toggle("Quest Tracker", false, nil, "Показывает активные квесты")
-    local qtCACHE_FILE = "DeltaCore/questtext.txt"
-    local qtWords = {}
-    pcall(function()
-        for line in readfile(qtCACHE_FILE):gmatch("[^\n]+") do
-            local k, v = line:match("^(.-)=(.*)$")
-            if k then qtWords[k] = v end
-        end
-    end)
-
-    local QT = { rows = {}, at = -99, busy = false }
-    local function qtTitle(name) return (name:gsub("(%l)(%u)", "%1 %2")) end
-    local VERB = { Elimination = "Eliminate", HandOver = "Hand over", Explore = "Explore", OpenContainer = "Open containers" }
-
-    local function qtRefresh()
-        QT.busy = true
-        task.spawn(function()
-            local rows = {}
-            pcall(function()
-                local me = LP.Name
-                local quests = Svc("ReplicatedStorage").Players[me].Status.Journey.Quests
-                for _, quest in ipairs(quests:GetChildren()) do
-                    local state = Attr(quest, "State")
-                    if state == "Active" then
-                        local seed = Attr(quest, "Seed")
-                        local objs = {}
-                        for _, o in ipairs(quest:GetChildren()) do
-                            if not Attr(o, "Complete") then
-                                local typ = Attr(o, "Type")
-                                local amt = tonumber(Attr(o, "Amount"))
-                                local prog = tonumber(Attr(o, "Progress")) or 0
-                                local key = quest.Name .. "|" .. tostring(seed or "story") .. "|" .. o.Name
-                                local text = qtWords[key] or VERB[typ] or tostring(typ or o.Name)
-                                objs[#objs + 1] = { text = text, prog = prog, amt = amt }
-                            end
-                        end
-                        if #objs > 0 then
-                            rows[#rows + 1] = { head = qtTitle(quest.Name) }
-                            for _, ob in ipairs(objs) do rows[#rows + 1] = ob end
-                        end
-                    end
-                end
-            end)
-            QT.rows, QT.at, QT.busy = rows, os.clock(), false
-        end)
-    end
-
-    DCUI:AddHud(function(now)
-        if not (DCUI.Open and qtOn.value) or DCUI.Boot then return end
-        if not QT.busy and now - QT.at > 2 then qtRefresh() end
-        local vp = ctx.vp
-        local W = 330
-        local x = DCUI.X + DCUI.W + 8
-        if vp and x + W > vp.X then x = DCUI.X - W - 8 end
-        local y = DCUI.Y
-        local h = max(DCUI.Y + DCUI.H - y, 60)
-        Box3(x, y, W, h, T.Border, T.Bg, Z.win)
-        Rect(x, y, W, 2, T.Accent, Z.panel)
-        Txt("Quest Tracker", x + 8, y + 8, T.Text, Z.txt)
-        local rowH = FS + 7
-        local ry, last = y + 30, y + h - rowH - 4
-        if #QT.rows == 0 then Txt(QT.at < 0 and "loading..." or "No active quests", x + 10, ry, T.Dim, Z.txt) end
-        for _, r in ipairs(QT.rows) do
-            if ry > last then Txt("...", x + 10, ry, T.Dim, Z.txt) break end
-            if r.head then
-                Txt(fit(r.head, W - 20), x + 10, ry, T.Accent, Z.txt)
-            else
-                local count = r.amt and (r.prog .. "/" .. r.amt) or ""
-                Txt(fit("- " .. r.text, W - 40 - TW(count)), x + 18, ry, T.Text, Z.txt)
-                Txt(count, x + W - 10 - TW(count), ry, T.Sub, Z.txt)
-                if r.amt and r.amt > 0 then
-                    Rect(x + 18, ry + FS + 2, W - 28, 2, T.Row, Z.row)
-                    Rect(x + 18, ry + FS + 2, floor((W - 28) * clamp(r.prog / r.amt, 0, 1)), 2, T.Accent, Z.row + 1)
-                end
-            end
-            ry = ry + rowH
-        end
-    end)
-end)()
-
--- ═══════════════════════════════════════════════════════════════════════
--- Camera — No Visor / FOV / Zoom / Gun Position
--- ═══════════════════════════════════════════════════════════════════════
-;(function()
-    local camSec = vis:Section("Camera", "Left")
-    local noVisor = camSec:Toggle("No Visor FX", false, nil, "Убирает визор/маску/защиту лица")
-    local zoom = camSec:Toggle("Zoom", false, nil, "Удерживать для зума"):AddKeybind("C", "Hold")
-    local zoomFov = camSec:Slider("Zoom FOV", 30, 1, 10, 70)
-
-    DCUI.GunPos = { on = camSec:Toggle("Gun Position", false, nil, "Двигает оружие на экране (не при прицеливании)") }
-    DCUI.GunPos.x = camSec:Slider("Gun Side", 0, 0.05, -4, 4, "st"):DependsOn(DCUI.GunPos.on)
-    DCUI.GunPos.y = camSec:Slider("Gun Height", 0, 0.05, -4, 4, "st"):DependsOn(DCUI.GunPos.on)
-    DCUI.GunPos.z = camSec:Slider("Gun Depth", 0, 0.05, -4, 4, "st"):DependsOn(DCUI.GunPos.on)
-
-    -- No Visor
     local FOLDERS = { "Visor", "HelmetMask", "Mask" }
     local VISIBLE = DCUI.Mem.GUI_VISIBLE
     local OFFSET = { ImageLabel = 0x7d4, Frame = 0x2fc }
+    local visorDown = false
+    local visorAddrs, nextLook = {}, 0
+    local nextSync = 0
     local saved = {}
+    local tidy = false
     local function effects()
-        local n = LP:FindFirstChild("PlayerGui")
+        local n = Svc("Players").LocalPlayer:FindFirstChild("PlayerGui")
         for _, name in ipairs({ "NoInsetGui", "MainFrame", "ScreenEffects" }) do n = n and n:FindFirstChild(name) end
         return n
     end
+    local partsSig, parts, walkedAt = nil, {}, -100
     local function eachPart(se, fn)
+        local found, sig = {}, { se.Address }
         for _, fname in ipairs(FOLDERS) do
             local folder = se:FindFirstChild(fname)
             if folder then
-                for _, c in ipairs(folder:GetChildren()) do
+                local kids = folder:GetChildren()
+                found[#found + 1] = { fname, folder, kids }
+                sig[#sig + 1] = folder.Address
+                for _, c in ipairs(kids) do sig[#sig + 1] = c.Address end
+            end
+        end
+        sig = table.concat(sig, ",")
+        local now = os.clock()
+        if sig ~= partsSig or now - walkedAt >= 15 then
+            local addrs, list = {}, {}
+            for _, f in ipairs(found) do
+                local fname, folder = f[1], f[2]
+                local folderAddr = folder.Address
+                for _, c in ipairs(f[3]) do
+                    if fname ~= "Mask" then addrs[#addrs + 1] = c.Address end
+                    local okP, p = pcall(function() return c.Parent end)
+                    if okP and (not p or p.Address ~= folderAddr) then pcall(function() c.Parent = folder end) end
                     local all = { c }
                     local okD, desc = pcall(function() return c:GetDescendants() end)
                     if okD then for _, d in ipairs(desc) do all[#all + 1] = d end end
                     for _, x in ipairs(all) do
                         local okC, cls = pcall(function() return x.ClassName end)
                         local off = okC and OFFSET[cls]
-                        if off then fn(x.Address + off) end
+                        if off then list[#list + 1] = x.Address + off end
                     end
                 end
             end
+            partsSig, parts, walkedAt, visorAddrs = sig, list, now, addrs
         end
+        for _, a in ipairs(parts) do fn(a) end
     end
     local function hide(se)
+        local n = 0
         eachPart(se, function(a)
             local okR, v = pcall(memory_read, "float", a)
             if okR and v ~= 1 then
                 if saved[a] == nil then saved[a] = v end
                 pcall(memory_write, "float", a, 1)
+                n = n + 1
             end
         end)
+        if n > 0 then DCUI.Log.event("visor hide " .. n) end
     end
     local function show(se)
+        local n = 0
         eachPart(se, function(a)
             local v = saved[a]
-            if v ~= nil then pcall(memory_write, "float", a, v) end
+            if v ~= nil then pcall(memory_write, "float", a, v); n = n + 1 end
         end)
         saved = {}
+        if n > 0 then DCUI.Log.event("visor show " .. n) end
     end
-    DCUI.OnUnload = DCUI.OnUnload or {}
     DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
         if DCUI.serverLeft then return end
-        local ok, se = pcall(effects)
-        if ok and se then show(se) end
+        local okE, se = pcall(effects)
+        if okE and se then show(se) end
     end
-    local nextSync = 0
+    DCUI:AddHud(function(now)
+        local vp = ctx.vp
+        if noVisor.value and vp then
+            if now >= nextLook then
+                nextLook = now + 0.05
+                local down = false
+                for _, a in ipairs(visorAddrs) do
+                    local okV, v = pcall(memory_read, "byte", a + VISIBLE)
+                    if okV and v == 1 then down = true break end
+                end
+                visorDown = down
+            end
+            local txt = visorDown and "Visor: Down" or "Visor: Up"
+            local w = TW(txt) + 16
+            local x, y = DCUI.HudPlace("visor", 12, 64, w, 20)
+            Box3(x, y, w, 20, T.Border, T.Bg, Z.box)
+            Txt(txt, x + w / 2, y + 3, visorDown and T.Accent or T.Sub, Z.boxT, true)
+        end
+        if now < nextSync then return end
+        nextSync = now + 1
+        if not noVisor.value and tidy then return end
+        local okE, se = pcall(effects)
+        if not okE or not se then return end
+        if noVisor.value then tidy = false; pcall(hide, se)
+        else pcall(show, se); tidy = true end
+    end)
+end)()
+
+noInvBlur = camSec:Toggle("No Inventory Blur", false, nil, "Turns off the blur behind the inventory")
+local noInvBg = camSec:Toggle("No Inventory Background", false, nil, "Removes the gray backing and pattern behind the inventory panels")
+
+;(function()
+    local PANELS = { "CharacterFrame", "InventoryFrame", "Loot", "TradeInfo", "Trading" }
+    local bpAddr, targets, saved, nextSync = nil, {}, {}, 0
+    local function backpack()
+        local pg = Svc("Players").LocalPlayer:FindFirstChild("PlayerGui")
+        local n = pg
+        for _, name in ipairs({ "MainGui", "MainFrame", "BackpackFrame" }) do n = n and n:FindFirstChild(name) end
+        return n
+    end
+    local function find(bp)
+        local addr = bp.Address
+        if addr == bpAddr then return end
+        bpAddr, targets, saved = addr, {}, {}
+        for _, name in ipairs(PANELS) do
+            local f = bp:FindFirstChild(name)
+            if f then
+                targets[#targets + 1] = f.Address + 0x2fc
+                local d = f:FindFirstChild("Decor")
+                if d and d.ClassName == "ImageLabel" then targets[#targets + 1] = d.Address + 0x7d4 end
+            end
+        end
+    end
+    local function hide()
+        for _, a in ipairs(targets) do
+            local okR, v = pcall(memory_read, "float", a)
+            if okR and v ~= 1 then
+                if saved[a] == nil then saved[a] = v end
+                pcall(memory_write, "float", a, 1)
+            end
+        end
+    end
+    local function show()
+        for a, v in pairs(saved) do pcall(memory_write, "float", a, v) end
+        saved = {}
+    end
+    local function sync(on)
+        local okB, bp = pcall(backpack)
+        if not okB or not bp then return end
+        local okF, errF = pcall(find, bp)
+        if not okF then DCUI.Log.event("inv bg find failed: " .. tostring(errF)) return end
+        if on then hide() else show() end
+    end
+    DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
+        if not DCUI.serverLeft and next(saved) then pcall(sync, false) end
+    end
     DCUI:AddHud(function(now)
         if now < nextSync then return end
         nextSync = now + 1
-        local ok, se = pcall(effects)
-        if not ok or not se then return end
-        if noVisor.value then pcall(hide, se) else pcall(show, se) end
+        if noInvBg.value or next(saved) then sync(noInvBg.value) end
     end)
+end)()
 
-    -- Zoom
+noAdsBlur = camSec:Toggle("No ADS Blur", false, nil, "Removes the blur when aiming down sights")
+noUnderwater = camSec:Toggle("No Underwater FX", false, nil, "Removes the blur, focus effect and haze underwater")
+local zoom = camSec:Toggle("Zoom", false, nil, "Hold the key to zoom"):AddKeybind("C", "Hold")
+local zoomFov = camSec:Slider("Zoom FOV", 30, 1, 10, 70)
+DCUI.GunPos = { on = camSec:Toggle("Gun Position", false, DCUI.GunPosApply, "Moves where the gun sits on screen while not aiming") }
+DCUI.GunPos.x = camSec:Slider("Gun Side", 0, 0.05, -4, 4, "st", DCUI.GunPosApply):DependsOn(DCUI.GunPos.on)
+DCUI.GunPos.y = camSec:Slider("Gun Height", 0, 0.05, -4, 4, "st", DCUI.GunPosApply):DependsOn(DCUI.GunPos.on)
+DCUI.GunPos.z = camSec:Slider("Gun Depth", 0, 0.05, -4, 4, "st", DCUI.GunPosApply):DependsOn(DCUI.GunPos.on)
+
+do
     local active, pre, addr, addrAt = false, nil, nil, 0
     local WATCH, FIGHT_HOLD, fightUntil = 0.0007, 2, 0
     local function zoomStep(watch)
@@ -4962,41 +5307,161 @@ end)()
         end
     end
     DCUI.ZoomCheck = function() zoomStep(false) end
-    DCUI.OnUnload = DCUI.OnUnload or {}
     DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
         if active and pre and addr and World.ok and not DCUI.serverLeft then
             pcall(memory_write, "float", addr + World.Cam.FieldOfView, pre)
         end
         active, pre = false, nil
     end
-    local conn2 = RunService.RenderStepped:Connect(function()
+    local conn
+    conn = RunService.RenderStepped:Connect(function()
         if DCUI.dead then
-            pcall(function() conn2:Disconnect() end)
+            if conn then pcall(function() conn:Disconnect() end); conn = nil end
             return
         end
         zoomStep(true)
     end)
+end
+
+DCUI.Fov = { on = camSec:Toggle("FOV Changer", false, nil,
+    "Sets your field of view through the game's own FOV value: no flicker, aiming still zooms. First use pauses about 6 s") }
+DCUI.Fov.deg = camSec:Slider("FOV", 100, 1, 30, 120):DependsOn(DCUI.Fov.on)
+function DCUI.Fov.pick(list, gameFov)
+    local found, n = nil, 0
+    for _, e in ipairs(list) do
+        if e.value == gameFov then found, n = e.addr, n + 1 end
+    end
+    if n == 1 then return found end
+    return nil, n
+end
+
+;(function()
+    local F = DCUI.Fov
+    local node, orig, wrote, origAttr, retryAt = nil, nil, nil, nil, 0
+    local function settings()
+        return Svc("ReplicatedStorage").Players[Svc("Players").LocalPlayer.Name].Settings.GameplaySettings
+    end
+    local function valid()
+        if not node then return false end
+        local ok, key = pcall(function() return memory_read("string", memory_read("uintptr", node + 16) + 24) end)
+        return ok and key == "BaseFov"
+    end
+    local owed = nil
+    local function settle()
+        if not owed then return end
+        pcall(function()
+            local off = World.ok and World.Cam.FieldOfView
+            if not off then return end
+            local a = workspace.CurrentCamera.Address + off
+            local cur = memory_read("float", a) * 180 / math.pi
+            if math.abs(cur - owed[2]) < 0.5 then owed = nil
+            elseif math.abs(cur - owed[1]) < 0.5 then
+                memory_write("float", a, owed[2] * math.pi / 180); owed = nil end
+        end)
+    end
+    local function setCam(from, to)
+        owed = { owed and owed[1] or from, to }
+        settle()
+    end
+    local function restore()
+        if orig and valid() then
+            pcall(memory_write, "double", node, orig)
+            if wrote then setCam(wrote, orig) end
+        end
+        if origAttr then pcall(function() settings():SetAttribute("DefaultFOV", origAttr) end) end
+        orig, wrote, origAttr = nil, nil, nil
+    end
+    local function find(quiet)
+        local okG, gameFov = pcall(function() return Attr(settings(), "DefaultFOV") end)
+        if not okG or type(gameFov) ~= "number" then return "the game's FOV setting can't be read yet" end
+        if not quiet then
+            DCUI:Notify("FOV Changer", "Finding the game's FOV value (pauses ~6 s)", 3)
+            Sleep(0.05)
+        end
+        local ok, nodes = pcall(getgc, { "BaseFov" })
+        if not ok or type(nodes) ~= "table" then return "the scan failed" end
+        local list = {}
+        for _, n in ipairs(nodes) do
+            if n.key == "BaseFov" and n.type == "number" and n.addr then
+                local okV, v = pcall(memory_read, "double", n.addr)
+                if okV then list[#list + 1] = { addr = n.addr, value = v } end
+            end
+        end
+        local a, count = F.pick(list, gameFov)
+        if not a and origAttr then a, count = F.pick(list, origAttr) end
+        if not a then
+            return count == 0 and "the game's FOV value was not found"
+                or "two values match your FOV: change the game's own FOV setting by 1 and switch this on again"
+        end
+        node = a
+    end
+    DCUI.Loop("fov", function()
+        Sleep(0.25)
+        if DCUI.Boot and not DCUI.dead then
+            local why = find(true)
+            if why then retryAt = os.clock() + 30 end
+        end
+        while not DCUI.dead do
+            local want = F.on.value and F.deg.value or nil
+            if want then
+                if not valid() then
+                    node = nil
+                    if os.clock() >= retryAt then
+                        local why = find()
+                        if why then retryAt = os.clock() + 30 end
+                    end
+                end
+                local okR, cur = pcall(memory_read, "double", node or 0)
+                if node and okR and cur ~= want then
+                    if cur ~= wrote then orig, origAttr = cur, nil end
+                    if pcall(memory_write, "double", node, want) then
+                        setCam(cur, want)
+                        wrote = want
+                        pcall(function()
+                            local s = settings()
+                            if origAttr == nil then origAttr = Attr(s, "DefaultFOV") end
+                            s:SetAttribute("DefaultFOV", want)
+                        end)
+                    end
+                end
+            elseif orig then restore() end
+            settle()
+            Sleep(0.25)
+        end
+    end)
+    DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
+        if not DCUI.serverLeft then restore() end
+    end
 end)()
 
--- ═══════════════════════════════════════════════════════════════════════
--- Movement — Omni Sprint / Hover / Quick Peek / Auto Sprint
--- ═══════════════════════════════════════════════════════════════════════
-;(function()
-    local mvSec = combat:Section("Movement", "Left")
-    local omni = mvSec:Toggle("Omni Sprint", false, nil, "Держит walk speed на Sprint Speed")
-    local sprintSpd = mvSec:Slider("Sprint Speed", 16, 1, 8, 21):DependsOn(omni)
-    local autoSpd = mvSec:Toggle("Auto Sprint Speed", false, nil, "Берёт скорость из UI + 2.7"):DependsOn(omni)
-    local hov = mvSec:Toggle("Hover", false, nil, "Поднимает над землёй"):AddKeybind("V", "Toggle")
-    local hoverH = mvSec:Slider("Hover Height", 4, 0.1, 0.5, 6.4, "st"):DependsOn(hov)
-    local qp = mvSec:Toggle("Quick Peek", false, nil, "Быстро встать для обзора"):AddKeybind("Q", "Hold")
-    local PEEK_HEIGHT = 6.4
+end)() else
+    local off = vis:Section("Visuals", "Left")
+    local dumpV, runV = DCUI.VisualsOff:match("offsets are for (%S+), Roblox is (%S+)")
+    off:Label("Off on this Roblox version")
+    off:Label("Roblox: " .. tostring(runV))
+    off:Label("Offsets: " .. tostring(dumpV))
+end
 
+---------------------------------------------------------------------------------------------
+-- MOVEMENT + VEHICLE
+---------------------------------------------------------------------------------------------
+local mv, veh = combat:MultiSection({ "Movement", "Vehicle" }, "Left")
+local omni = mv:Toggle("Omni Sprint", false, nil, "Holds your walk speed at Sprint Speed")
+local sprintSpd = mv:Slider("Sprint Speed", 16, 1, 8, 21, ""):DependsOn(omni)
+local autoSpd = mv:Toggle("Auto Sprint Speed", false, nil,
+    "Uses the speed on your character screen + 2.7 (8-21), and moves the slider to it"):DependsOn(omni)
+local hov = mv:Toggle("Hover", false, nil, "Holds you higher off the ground"):AddKeybind("V", "Toggle")
+local hoverH = mv:Slider("Hover Height", 4, 0.1, 0.5, 6.4, "st"):DependsOn(hov)
+local qp = mv:Toggle("Quick Peek", false, nil, "Hold the key to stand taller and see over cover"):AddKeybind("Q", "Hold")
+local PEEK_HEIGHT = 6.4
+local vb = veh:Toggle("Vehicle Boost", false)
+veh:Slider("Boost Power", 1.5, 0.1, 1, 5, "x"):DependsOn(vb)
+
+;(function()
     local lpRef, hum, humChar = nil, nil, nil
     local origH, origS = nil, nil
     local heightOn, peeking, speedOn = false, false, false
-    local KNOWN_HIP = 0x188
-    local hipSeen, hipOk = nil, false
-
+    local speedLabel, autoAt, autoVal = nil, 0, nil
     local function humAddr()
         lpRef = lpRef or Svc("Players").LocalPlayer
         local char = lpRef.Character
@@ -5013,6 +5478,30 @@ end)()
         local okR, cur = pcall(memory_read, "float", a + o)
         return (okR and type(cur) == "number" and cur > lo and cur < hi) and cur or default
     end
+    local function settle()
+        pcall(function()
+            local hrp = lpRef.Character:FindFirstChild("HumanoidRootPart")
+            local v = hrp.AssemblyLinearVelocity
+            if v.Y > 1 then hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z) end
+        end)
+    end
+    local function autoSpeed()
+        local now = os.clock()
+        if now - autoAt < 0.25 then return end
+        autoAt = now
+        local ok, text = pcall(function()
+            if not speedLabel then
+                speedLabel = lpRef.PlayerGui.MainGui.MainFrame.BackpackFrame.CharacterFrame.VitalSigns.Speed.Number
+            end
+            return speedLabel.Text
+        end)
+        local n = ok and type(text) == "string" and tonumber(text:match("^([%d%.]+)"))
+        if not n then speedLabel = nil return end
+        local v = math.clamp(n + 2.7, 8, 21)
+        if v ~= autoVal then autoVal = v; pcall(function() sprintSpd:Set(v) end) end
+    end
+    local KNOWN_HIP = 0x188
+    local hipSeen, hipOk = nil, false
     local function hipOff(H, a)
         if H.HipHeight then return H.HipHeight end
         if not a then return nil end
@@ -5022,13 +5511,6 @@ end)()
             hipOk = okR and type(v) == "number" and v > 0.1 and v < 20
         end
         return hipOk and KNOWN_HIP or nil
-    end
-    local function settle()
-        pcall(function()
-            local hrp = lpRef.Character:FindFirstChild("HumanoidRootPart")
-            local v = hrp.AssemblyLinearVelocity
-            if v.Y > 1 then hrp.AssemblyLinearVelocity = V3(v.X, 0, v.Z) end
-        end)
     end
     local function stopHeight(H)
         local a = humAddr()
@@ -5043,9 +5525,8 @@ end)()
             if H.Walkspeed then pcall(memory_write, "float", a + H.Walkspeed, origS) end
             if H.WalkspeedCheck then pcall(memory_write, "float", a + H.WalkspeedCheck, origS) end
         end
-        speedOn = false
+        speedOn, autoVal = false, nil
     end
-    DCUI.OnUnload = DCUI.OnUnload or {}
     DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
         if DCUI.serverLeft then return end
         local H = offs()
@@ -5053,19 +5534,6 @@ end)()
         if heightOn then pcall(stopHeight, H) end
         if speedOn then pcall(stopSpeed, H) end
     end
-
-    local autoAt = 0
-    local function autoSpeed()
-        local now = os.clock()
-        if now - autoAt < 0.25 then return end
-        autoAt = now
-        local v = DCUI.Vital and DCUI.Vital.Speed
-        if type(v) == "number" then
-            local n = math.clamp(v + 2.7, 8, 21)
-            pcall(function() sprintSpd:Set(n) end)
-        end
-    end
-
     DCUI.Loop("movement", function()
         while not DCUI.dead do
             local H = not DCUI.Boot and offs()
@@ -5082,9 +5550,7 @@ end)()
                         if peeking and not peek then settle() end
                         heightOn, peeking = true, peek and true or false
                     end
-                elseif heightOn then
-                    stopHeight(H)
-                end
+                elseif heightOn then stopHeight(H) end
                 if sprint then
                     if autoSpd.value then autoSpeed() end
                     if a then
@@ -5093,451 +5559,1325 @@ end)()
                         if H.WalkspeedCheck then memory_write("float", a + H.WalkspeedCheck, sprintSpd.value) end
                         speedOn = true
                     end
-                elseif speedOn then
-                    stopSpeed(H)
-                end
+                elseif speedOn then stopSpeed(H) end
             end)
             Sleep((heightOn or speedOn) and 0.08 or 0.05)
         end
     end)
 end)()
 
--- ═══════════════════════════════════════════════════════════════════════
--- Alerts — Mod Alert + Cheat Detector + staff list
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- REPORTS
+---------------------------------------------------------------------------------------------
+local rep = combat:Section("Reports", "Left")
 ;(function()
-    local alertSec = combat:Section("Alerts", "Right")
-    local modOn = alertSec:Toggle("Mod Alert", true, nil, "Флаги модераторов и V6 владельцев")
-    local cd = alertSec:Toggle("Cheat Detector", false, nil, "Флаги по KDR (15+ kills) или 3+ репортам")
-    local kdrLimit = alertSec:Slider("KDR Limit", 3, 0.1, 1, 10):DependsOn(cd)
-
-    local OWNER_ID = 11706483940
-    local V4_TAGS = { ["Early Access"] = true, Moderator = true, Mod = true, Admin = true,
-        Developer = true, Dev = true, Staff = true }
-    local GROUP_ID = 3765739
-    local function staffRank(r) return r == 3 or r >= 5 end
-    local GROUP_TTL = 86400
-    local staff = { by = nil, at = 0, retry = 0 }
-    local function groupFile() return DCUI.Folder .. "\\stafflist.txt" end
-
-    pcall(function()
-        local txt = readfile(groupFile())
-        local at = tonumber(txt:match("^(%d+)\n"))
-        if not at then return end
-        local by = {}
-        for uid, rank, role in txt:gmatch("\n(%d+)\t(%d+)\t([^\n]*)") do
-            by[tonumber(uid)] = { rank = tonumber(rank), role = role }
-        end
-        staff.by, staff.at = by, at
-    end)
-
-    local function fetchStaff()
-        local function get(url)
-            while not DCUI.dead and not DCUI.Boot and not DCUI.Idle(1.5) do Sleep(0.25) end
-            if DCUI.dead then return nil end
-            local ok, js = pcall(DCUI.Http, url)
-            Sleep(DCUI.Boot and 0.01 or 1)
-            return ok and type(js) == "string" and js or nil
-        end
-        local base = "https://groups.roblox.com/v1/groups/" .. GROUP_ID .. "/roles"
-        local js = get(base)
-        if not (js and js:find('"roles"', 1, true)) then return false end
-        local by, lines = {}, { tostring(os.time()) }
-        for id, role, rank, count in js:gmatch('{"id":(%d+),"name":"([^"]*)","rank":(%d+),"memberCount":(%d+)') do
-            rank = tonumber(rank)
-            if staffRank(rank) and tonumber(count) > 0 then
-                local cursor, pages = nil, 0
-                repeat
-                    local page = get(base .. "/" .. id .. "/users?limit=100&sortOrder=Asc"
-                        .. (cursor and ("&cursor=" .. cursor:gsub("[^%w]", function(c)
-                            return string.format("%%%02X", c:byte())
-                        end)) or ""))
-                    if not (page and page:find('"data"', 1, true)) then return false end
-                    for uid in page:gmatch('"userId":(%d+)') do
-                        by[tonumber(uid)] = { rank = rank, role = role }
-                        lines[#lines + 1] = uid .. "\t" .. rank .. "\t" .. role
-                    end
-                    cursor = page:match('"nextPageCursor":"([^"]+)"')
-                    pages = pages + 1
-                until not cursor or pages >= 20
-            end
-        end
-        staff.by, staff.at = by, os.time()
-        pcall(writefile, groupFile(), table.concat(lines, "\n"))
-        return true
-    end
-
-    DCUI.Loop("staff list", function()
-        while not DCUI.dead do
-            local due = not staff.by or (not DCUI.Boot and os.time() - staff.at >= GROUP_TTL)
-            if modOn.value and due and os.clock() >= staff.retry then
-                local ok, done = pcall(fetchStaff)
-                if not (ok and done) then staff.retry = os.clock() + 600 end
-            end
-            Sleep(5)
-        end
-    end)
-
-    local function groupReady() return staff.by ~= nil end
-    local function groupOf(uid) return staff.by and staff.by[uid] or nil end
-
-    local MIN_KILLS, REPORT_LIMIT = 15, 3
-    local C_OWNER, C_TAG, C_PREM = RGB(255, 80, 80), RGB(255, 230, 60), RGB(255, 170, 60)
-    local mods, cheats, nodes = {}, {}, {}
-
-    local function modReason(p, name, n)
-        if p.UserId == OWNER_ID then return "V6 Owner", C_OWNER end
-        local tag = Attr(p, "SpecialChatTag")
-        if type(tag) == "string" and V4_TAGS[tag] then return "tag: " .. tag, C_TAG end
-        local owner = n.tags and n.tags:FindFirstChild("players")
-        if owner and Attr(owner, "1") == true then return "tag: Owner", C_TAG end
-        local g = groupOf(p.UserId)
-        if g and staffRank(g.rank) then return "tag: " .. g.role, C_TAG end
-        local prem = n.gv and Attr(n.gv, "PremiumLevel")
-        if type(prem) == "number" and prem >= 4 then return "premium " .. prem, C_PREM end
-    end
-
-    local function cheatInfo(n)
-        local kp = tonumber(Attr(n.stats, "K_PVP")) or 0
-        local dp = tonumber(Attr(n.stats, "D_PVP")) or 0
-        local reports = n.reports and tonumber(Attr(n.reports, "1")) or 0
-        local kdr = dp > 0 and kp / dp or kp
-        local kdrHit = kp >= MIN_KILLS and kdr >= kdrLimit.value
-        if not kdrHit and reports < REPORT_LIMIT then return nil end
-        return { kdr = kdr, reports = reports }
-    end
-
-    DCUI.Loop("alerts", function()
-        while not DCUI.dead do
-            if not DCUI.Boot and (modOn.value or cd.value) then
-                local plist, sig = DCUI.PlayerList()
-                local okP = sig ~= false
-                local me = LP.Name
-                if okP then
-                    local here = {}
-                    local names = {}
-                    for _, p in ipairs(plist) do
-                        local okN, name = pcall(function() return p.Name end)
-                        if okN and name and name ~= me then names[#names + 1] = name end
-                    end
-                    for _, name in ipairs(names) do
-                        if DCUI.TargetsStale() then break end
-                        local okL, p = pcall(function() return Svc("Players"):FindFirstChild(name) end)
-                        if okL and p then
-                            here[name] = true
-                            local r = DCUI.PD.get(name)
-                            if r then
-                                local n = nodes[name]
-                                if not n or n.addr ~= r.addr then
-                                    n = { addr = r.addr }
-                                    nodes[name] = n
-                                end
-                                n.stats, n.reports, n.gv, n.tags = r.stats, r.reports, r.gv, r.tags
-                                if modOn.value and not n.modDone and groupReady() then
-                                    n.modDone = true
-                                    local okM, why, col = pcall(modReason, p, name, n)
-                                    if okM and why and not mods[name] then
-                                        mods[name] = { text = name .. " - " .. why }
-                                        DCUI:Notify("Mod Alert", name .. " - " .. why, 6, "warning")
-                                    end
-                                end
-                                if cd.value and os.clock() >= (n.cdAt or 0) then
-                                    n.cdAt = os.clock() + 30
-                                    local okC, info = pcall(cheatInfo, n)
-                                    if okC and info and not cheats[name] then
-                                        DCUI:Notify("Cheat Detector", string.format("%s KDR %.1f R:%d", name, info.kdr, info.reports), 6, "warning")
-                                    end
-                                    if info then cheats[name] = info else cheats[name] = nil end
-                                end
-                            end
-                        end
-                        Sleep(0.001)
-                    end
-                    for name in pairs(nodes) do if not here[name] then nodes[name] = nil end end
-                    for name in pairs(mods) do if not here[name] then mods[name] = nil end end
-                    for name in pairs(cheats) do if not here[name] then cheats[name] = nil end end
-                end
-            end
-            if not modOn.value then mods = {}; for _, n in pairs(nodes) do n.modDone = nil end end
-            if not cd.value then cheats = {}; for _, n in pairs(nodes) do n.cdAt = nil end end
-            Sleep(5)
-        end
-    end)
-end)()
-
--- ═══════════════════════════════════════════════════════════════════════
--- Hit Log — через Combat.Headshots/Bodyshots
--- ═══════════════════════════════════════════════════════════════════════
-;(function()
-    local hitFeed = DCUI:CreateFeed({ max = 8, duration = 4, visible = false, name = "Hit Log" })
-    local hlSec = combat:Section("Hit Log", "Right")
-    local hlOn = hlSec:Toggle("Enabled", false, function(v) hitFeed:SetVisible(v); DCUI.HitLogOn = v end, "Показывает попадания")
-    hlSec:Slider("Max Lines", 8, 1, 3, 15, nil, function(v) hitFeed:SetMax(v) end):DependsOn(hlOn)
-    hlSec:Slider("Duration", 4, 0.5, 1, 10, "s", function(v) hitFeed:SetDuration(v) end):DependsOn(hlOn)
-    local logKills = hlSec:Toggle("Log Kills", true):DependsOn(hlOn)
-    local hsCol = hlSec:Colorpicker("Headshot Color", RGB(220, 80, 80)):DependsOn(hlOn)
-    local bsCol = hlSec:Colorpicker("Bodyshot Color", RGB(230, 175, 60)):DependsOn(hlOn)
-    local kCol = hlSec:Colorpicker("Kill Color", RGB(235, 235, 235)):DependsOn(hlOn)
-
-    local HL = { at = 0, base = nil, watch = {}, pend = {} }
-    local function hlCount(old, new)
-        if new == nil or new == old then return 0 end
-        if type(new) == "number" then
-            if old == nil then return new <= 3 and new or 0 end
-            return math.max(new - (tonumber(old) or 0), 0)
-        end
-        return 1
-    end
-    local function hlPush(kind, n, name, dmg)
-        local txt = kind .. (n > 1 and (" x" .. n) or "") .. (name and ("  " .. name) or "")
-            .. (dmg and ("  " .. floor(dmg + 0.5) .. " dmg") or "")
-        hitFeed:Push(txt, kind == "Headshot" and hsCol.value or bsCol.value)
-    end
-    DCUI:AddHud(function(now)
-        if not hlOn.value or DCUI.Boot or now - HL.at < 0.15 then return end
-        HL.at = now
-        local ok, hs, bs = pcall(function()
-            local c = HL.node
-            if not c then
-                local me = LP.Name
-                c = Svc("ReplicatedStorage").Players[me].Status.GameplayVariables.Combat
-                HL.node = c
-            end
-            return Attr(c, "Headshots"), Attr(c, "Bodyshots")
-        end)
-        if not ok then HL.node, HL.base = nil, nil return end
-        local base = HL.base
-        HL.base = { hs, bs }
-        local nH = base and hlCount(base[1], hs) or 0
-        local nB = base and hlCount(base[2], bs) or 0
-
-        local th = DCUI.TargetHud
-        local cur = th and th.cur
-        if cur and not cur.ghost then
-            local w = HL.watch[cur.uid] or { t = cur }
-            w.t, w.untilT = cur, math.max(w.untilT or 0, now + 1)
-            HL.watch[cur.uid] = w
-            HL.aim, HL.aimAt = w, now
-        end
-        local stale = DCUI.TargetsStale()
-        local died = {}
-        local live = {}
-        if th then for _, e in ipairs(th.list) do live[e] = true end end
-        for uid, w in pairs(stale and {} or HL.watch) do
-            if now > w.untilT or not live[w.t] then HL.watch[uid] = nil
-            else
-                local okH, h = pcall(function()
-                    if w.t.dead then return 0 end
-                    local hp, _, dead = DCUI.HumRead(w.t.haddr)
-                    if hp == nil then return w.t.hum.Health end
-                    return dead and 0 or hp
-                end)
-                if okH and type(h) == "number" and h <= 0 then w.t.dead = true end
-                if okH and type(h) == "number" then
-                    if w.hp and h < w.hp then w.drop, w.dropAt = (w.drop or 0) + (w.hp - h), now end
-                    if w.hp and w.hp > 0 and h <= 0 then died[#died + 1] = w end
-                    w.hp = h
-                end
-            end
-        end
-        if nH + nB > 0 then
-            local w = HL.aim and now - HL.aimAt < 1 and HL.aim or nil
-            if w then
-                if w.dropAt and now - w.dropAt > 0.6 then w.drop = nil end
-                w.hitAt, w.untilT = now, now + 3
-            end
-            if nH > 0 then HL.pend[#HL.pend + 1] = { kind = "Headshot", n = nH, w = w, at = now } end
-            if nB > 0 then HL.pend[#HL.pend + 1] = { kind = "Bodyshot", n = nB, w = w, at = now } end
-        end
-        local keep = {}
-        for _, p in ipairs(HL.pend) do
-            local w = p.w
-            if w and w.drop and w.drop > 0 then
-                hlPush(p.kind, p.n, w.t.name, w.drop)
-                w.drop = nil
-            elseif not w or now - p.at > 0.6 then
-                hlPush(p.kind, p.n, w and w.t.name)
-            else
-                keep[#keep + 1] = p
-            end
-        end
-        HL.pend = keep
-        if logKills.value then
-            for _, w in ipairs(died) do
-                if w.hitAt and now - w.hitAt < 3 then
-                    hitFeed:Push("Killed  " .. w.t.name, kCol.value)
-                    w.hitAt = nil
-                end
-            end
-        end
-    end)
-end)()
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ UI-телеметрия HUD render
--- ═══════════════════════════════════════════════════════════════════════
-DCUI:AddHud(function(now)
-    if not teleOn.value or DCUI.Boot then return end
-    local vp = ctx.vp
-    if not vp then return end
-    local x, y = DCUI.HudPlace("telemetry", 12, 40, 240, 200)
-    local rowH = FS + 3
-
-    if teleVital.value and DCUI.Vital then
-        local v = DCUI.Vital
-        local rows = {}
-        for _, k in ipairs({ "Health", "Hunger", "Hydration", "Radiation", "Sanity", "Speed" }) do
-            if v[k] ~= nil then
-                rows[#rows + 1] = string.format("%s: %s", k, tostring(v[k]))
-            end
-        end
-        if #rows > 0 then
-            local h = 22 + #rows * rowH + 4
-            Box3(x, y, 240, h, T.Border, T.Bg, Z.note)
-            Txt("Vital Signs", x + 6, y + 4, T.Accent, Z.note + 1)
-            for i, r in ipairs(rows) do
-                Txt(r, x + 6, y + 22 + (i - 1) * rowH, T.Text, Z.note + 1)
-            end
-            y = y + h + 6
-        end
-    end
-
-    if teleProt.value and DCUI.Protection then
-        local p = DCUI.Protection
-        local rows = {}
-        for _, k in ipairs({ "Burn", "Electricity", "Explosion", "Melee", "Projectile", "Radiation" }) do
-            if p[k] ~= nil then
-                rows[#rows + 1] = string.format("%s: %s", k, tostring(p[k]))
-            end
-        end
-        if #rows > 0 then
-            local h = 22 + #rows * rowH + 4
-            Box3(x, y, 240, h, T.Border, T.Bg, Z.note)
-            Txt("Protection", x + 6, y + 4, T.Accent, Z.note + 1)
-            for i, r in ipairs(rows) do
-                Txt(r, x + 6, y + 22 + (i - 1) * rowH, T.Text, Z.note + 1)
-            end
-            y = y + h + 6
-        end
-    end
-
-    if teleStats.value and DCUI.Stats then
-        local s = DCUI.Stats
-        local rows = {}
-        for _, k in ipairs({ "Damage", "ArmorPen", "FireRate", "MuzzleVelocity", "Range", "LoadedAmmo", "AmmoType" }) do
-            if s[k] ~= nil then
-                rows[#rows + 1] = string.format("%s: %s", k, tostring(s[k]))
-            end
-        end
-        if #rows > 0 then
-            local h = 22 + #rows * rowH + 4
-            Box3(x, y, 240, h, T.Border, T.Bg, Z.note)
-            Txt("Weapon Stats", x + 6, y + 4, T.Accent, Z.note + 1)
-            for i, r in ipairs(rows) do
-                Txt(r, x + 6, y + 22 + (i - 1) * rowH, T.Text, Z.note + 1)
-            end
-            y = y + h + 6
-        end
-    end
-
-    if teleEnemies.value and DCUI.Enemies then
-        local rows = {}
-        for name, e in pairs(DCUI.Enemies) do
-            local interesting = e.god or e.invisible or e.premium >= 4
-            if interesting or teleEnemiesAll.value then
-                local flags = {}
-                if e.god then flags[#flags + 1] = "GOD" end
-                if e.invisible then flags[#flags + 1] = "INV" end
-                if e.premium and e.premium >= 4 then flags[#flags + 1] = "PREM" .. e.premium end
-                local pos = ""
-                if e.pos then
-                    pos = string.format(" (%.0f, %.0f)", e.pos.x, e.pos.z)
-                end
-                rows[#rows + 1] = string.format("%s %s%s", name, table.concat(flags, ","), pos)
-            end
-        end
-        table.sort(rows)
-        if #rows > 0 then
-            local shown = math.min(#rows, 20)
-            local h = 22 + shown * rowH + 4 + (#rows > shown and rowH or 0)
-            Box3(x, y, 240, h, T.Border, T.Bg, Z.note)
-            Txt("Enemies (" .. #rows .. ")", x + 6, y + 4, T.Warn, Z.note + 1)
-            for i = 1, shown do
-                Txt(rows[i], x + 6, y + 22 + (i - 1) * rowH, T.Text, Z.note + 1)
-            end
-            if #rows > shown then
-                Txt("... +" .. (#rows - shown) .. " more", x + 6, y + 22 + shown * rowH, T.Dim, Z.note + 1)
-            end
-        end
-    end
-end)
-
--- ═══════════════════════════════════════════════════════════════════════
--- ★ Reports / Suicide / Anti-AFK / Panic
--- ═══════════════════════════════════════════════════════════════════════
-;(function()
-    local miscSec = combat:Section("Misc", "Left")
-    local repLabel = miscSec:Label("Reports: -")
-    local notifyRep = miscSec:Toggle("Notify on New Report", false)
-    local antiAfk = miscSec:Toggle("Anti AFK", true, nil, "Двигает мышь раз в 8 минут")
-    local panicKey = miscSec:Keybind("Panic Key", "End", nil, "Полная выгрузка", "Toggle")
-    panicKey.onPress = function() DCUI:Destroy() end
-    miscSec:Button("Panic (Unload)", function() DCUI:Destroy() end)
-
-    local text, col = "Reports: -", T.Dim
-    repLabel:SetText(text)
-    local folder, last = nil, nil
+    local text, col = "Current Reports: -", T.Dim
+    rep:Label(function() return text, col end)
+    local notify = rep:Toggle("Notify on New Report", false, nil, "Sends a notification when your report count goes up")
     DCUI.Loop("reports", function()
+        local folder, last = nil, nil
         while not DCUI.dead do
             if not DCUI.Boot then
                 local ok, n = pcall(function()
                     if not folder then
-                        local lp = LP
+                        local lp = Svc("Players").LocalPlayer
                         folder = Svc("ReplicatedStorage").Players[lp.Name].Status.UAC.Reports
                     end
                     return Attr(folder, "1")
                 end)
                 if ok then
                     n = tonumber(n) or 0
-                    text = "Reports: " .. n
-                    if last and n > last and notifyRep.value then
-                        DCUI:Notify("Reports", "You were reported: now " .. n, 6, "warning")
+                    text, col = "Current Reports: " .. n, n > 0 and T.Warn or T.Ok
+                    if last and n > last and notify.value then
+                        DCUI:Notify("Reports", "You were reported: now " .. n .. " report" .. (n == 1 and "" or "s"), 6, "warning")
                     end
                     last = n
                 else
-                    folder, text = nil, "Reports: unavailable"
+                    folder, text, col = nil, "Current Reports: unavailable", T.Dim
                 end
             end
             Sleep(5)
         end
     end)
+end)()
 
-    local EVERY = 480
-    local lastNudge, nextCheck, back = tick(), 0, false
+---------------------------------------------------------------------------------------------
+-- ALERTS (Mod + Cheat Detector)
+---------------------------------------------------------------------------------------------
+local alerts = combat:Section("Alerts", "Right")
+local modOn = alerts:Toggle("Mod Alert", true, nil, "Flags moderators and the V5 owner")
+local cd = alerts:Toggle("Cheat Detector", false, nil, "Flags players with a high PVP KDR (15+ kills) or 3+ reports")
+local kdrLimit = alerts:Slider("KDR Limit", 3, 0.1, 1, 10):DependsOn(cd)
+
+do
+local OWNER_ID = 11706483940
+local V4_TAGS = { ["Early Access"] = true, Moderator = true, Mod = true, Admin = true,
+    Developer = true, Dev = true, Staff = true }
+local GROUP_ID = 3765739
+local function staffRank(r) return r == 3 or r >= 5 end
+local GROUP_TTL = 86400
+local staff = { by = nil, at = 0, retry = 0 }
+local function groupFile() return DCUI.Folder .. "\\stafflist.txt" end
+pcall(function()
+    local txt = readfile(groupFile())
+    local at = tonumber(txt:match("^(%d+)\n"))
+    if not at then return end
+    local by = {}
+    for uid, rank, role in txt:gmatch("\n(%d+)\t(%d+)\t([^\n]*)") do
+        by[tonumber(uid)] = { rank = tonumber(rank), role = role }
+    end
+    staff.by, staff.at = by, at
+end)
+local function fetchStaff()
+    local function get(url)
+        while not DCUI.dead and not DCUI.Boot and not DCUI.Idle(1.5) do Sleep(0.25) end
+        if DCUI.dead then return nil end
+        local ok, js = pcall(DCUI.Http, url)
+        Sleep(DCUI.Boot and 0.01 or 1)
+        return ok and type(js) == "string" and js or nil
+    end
+    local base = "https://groups.roblox.com/v1/groups/" .. GROUP_ID .. "/roles"
+    local js = get(base)
+    if not (js and js:find('"roles"', 1, true)) then return false end
+    local by, lines = {}, { tostring(os.time()) }
+    for id, role, rank, count in js:gmatch('{"id":(%d+),"name":"([^"]*)","rank":(%d+),"memberCount":(%d+)') do
+        rank = tonumber(rank)
+        if staffRank(rank) and tonumber(count) > 0 then
+            local cursor, pages = nil, 0
+            repeat
+                local page = get(base .. "/" .. id .. "/users?limit=100&sortOrder=Asc"
+                    .. (cursor and ("&cursor=" .. cursor:gsub("[^%w]", function(c)
+                        return string.format("%%%02X", c:byte())
+                    end)) or ""))
+                if not (page and page:find('"data"', 1, true)) then return false end
+                for uid in page:gmatch('"userId":(%d+)') do
+                    by[tonumber(uid)] = { rank = rank, role = role }
+                    lines[#lines + 1] = uid .. "\t" .. rank .. "\t" .. role
+                end
+                cursor = page:match('"nextPageCursor":"([^"]+)"')
+                pages = pages + 1
+            until not cursor or pages >= 20
+        end
+    end
+    staff.by, staff.at = by, os.time()
+    pcall(writefile, groupFile(), table.concat(lines, "\n"))
+    DCUI.Log.event("staff list " .. (#lines - 1))
+    return true
+end
+DCUI.Loop("staff list", function()
+    while not DCUI.dead do
+        local due = not staff.by or (not DCUI.Boot and os.time() - staff.at >= GROUP_TTL)
+        if modOn.value and due and os.clock() >= staff.retry then
+            local ok, done = pcall(fetchStaff)
+            if not (ok and done) then staff.retry = os.clock() + 600 end
+        end
+        Sleep(5)
+    end
+end)
+local function groupReady() return staff.by ~= nil end
+local function groupOf(uid) return staff.by and staff.by[uid] or nil end
+local MIN_KILLS, REPORT_LIMIT = 15, 3
+local C_OWNER, C_TAG, C_PREM = RGB(255, 80, 80), RGB(255, 230, 60), RGB(255, 170, 60)
+local C_KDR, C_REP = RGB(255, 80, 80), RGB(255, 170, 60)
+local mods, cheats, nodes = {}, {}, {}
+local settleUntil = os.clock() + 13
+local modLines, cheatLines = {}, {}
+local function sorted(list)
+    local out = {}
+    for _, e in pairs(list) do out[#out + 1] = e end
+    table.sort(out, function(a, b) return a.text < b.text end)
+    return out
+end
+local function statNodes(name)
+    local r = DCUI.PD.get(name)
+    if not (r and r.stats) then return nil end
+    local n = nodes[name]
+    if not n or n.addr ~= r.addr then n = { addr = r.addr }; nodes[name] = n end
+    n.stats, n.reports, n.gv, n.tags = r.stats, r.reports, r.gv, r.tags
+    return n
+end
+local function modReason(p, name, n)
+    if p.UserId == OWNER_ID then return "V5 Owner", C_OWNER end
+    local tag = Attr(p, "SpecialChatTag")
+    if type(tag) == "string" and V4_TAGS[tag] then return "tag: " .. tag, C_TAG end
+    local owner = n.tags and n.tags:FindFirstChild("players")
+    if owner and Attr(owner, "1") == true then return "tag: Owner", C_TAG end
+    local g = groupOf(p.UserId)
+    if g and staffRank(g.rank) then return "tag: " .. g.role, C_TAG end
+    local prem = n.gv and Attr(n.gv, "PremiumLevel")
+    if type(prem) == "number" and prem >= 4 then return "premium level " .. prem, C_PREM end
+end
+local function cheatInfo(n, name)
+    local kp = tonumber(Attr(n.stats, "K_PVP")) or 0
+    local dp = tonumber(Attr(n.stats, "D_PVP")) or 0
+    local reports = n.reports and tonumber(Attr(n.reports, "1")) or 0
+    local kdr = dp > 0 and kp / dp or kp
+    local kdrHit = kp >= MIN_KILLS and kdr >= kdrLimit.value
+    if not kdrHit and reports < REPORT_LIMIT then return nil end
+    return { kdr = kdr, reports = reports, color = kdrHit and C_KDR or C_REP }
+end
+DCUI.Loop("alerts", function()
+    while not DCUI.dead do
+        if not DCUI.Boot and (modOn.value or cd.value) then
+            local plist, sig = DCUI.PlayerList()
+            local okP = sig ~= false
+            if okP and (os.clock() < settleUntil or #plist <= 1) then okP = false end
+            local okMe, me = pcall(function() return Svc("Players").LocalPlayer.Name end)
+            if okP and okMe then
+                local here = {}
+                local names = {}
+                for _, p in ipairs(plist) do
+                    local okN, name = pcall(function() return p.Name end)
+                    if okN and name and name ~= me then names[#names + 1] = name end
+                end
+                for _, name in ipairs(names) do
+                    local okL, p = pcall(function() return Svc("Players"):FindFirstChild(name) end)
+                    if okL and p then
+                        here[name] = true
+                        local okS, n = pcall(statNodes, name)
+                        okS = okS and n ~= nil
+                        local nowC = os.clock()
+                        local okU, uid = pcall(function() return p.UserId end)
+                        local doMod = modOn.value and okS and not n.modDone and okU and groupReady(uid)
+                        local doCd = cd.value and okS and nowC >= (n.cdAt or 0)
+                        if okS then
+                            if doMod then
+                                n.modDone = true
+                                local okM, why, col = pcall(modReason, p, name, n)
+                                if okM and why and not mods[name] then
+                                    mods[name] = { text = name .. " - " .. why, color = col }
+                                    DCUI:Notify("Mod Alert", name .. " - " .. why, 6, "warning")
+                                end
+                            end
+                            if doCd then
+                                n.cdAt = nowC + 30
+                                local okC, info = pcall(cheatInfo, n, name)
+                                if okC then
+                                    if info and not cheats[name] then
+                                        DCUI:Notify("Cheat Detector", string.format("%s - KDR %.1f, reports %d",
+                                            name, info.kdr, info.reports), 6, "warning")
+                                    end
+                                    if info then info.text = string.format("%s  KDR %.1f  R:%d", name, info.kdr, info.reports) end
+                                    cheats[name] = info
+                                end
+                            end
+                        end
+                        Sleep()
+                    end
+                end
+                for name in pairs(nodes) do if not here[name] then nodes[name] = nil end end
+                for name in pairs(mods) do
+                    if not here[name] then
+                        mods[name] = nil
+                        DCUI:Notify("Mod Alert", name .. " has left the server", 4, "info")
+                    end
+                end
+                for name in pairs(cheats) do if not here[name] then cheats[name] = nil end end
+            end
+        end
+        if not modOn.value then mods = {}; for _, n in pairs(nodes) do n.modDone = nil end end
+        if not cd.value then cheats = {}; for _, n in pairs(nodes) do n.cdAt = nil end end
+        modLines, cheatLines = sorted(mods), sorted(cheats)
+        Sleep(5)
+    end
+end)
+local function panel(id, title, lines, empty, x, y)
+    local w = TW(title) + 16
+    for _, e in ipairs(lines) do w = max(w, TW(e.text) + 16) end
+    if #lines == 0 then w = max(w, TW(empty) + 16) end
+    w = max(w, 150)
+    local rowH = FS + 4
+    local h = 22 + max(#lines, 1) * rowH
+    local nextY = y + h + 8
+    x, y = DCUI.HudPlace(id, x, y, w, h)
+    Box3(x, y, w, h, T.Border, T.Bg, Z.box)
+    Txt(title, x + 8, y + 4, T.Accent, Z.boxT)
+    if #lines == 0 then Txt(empty, x + 8, y + 20, T.Sub, Z.boxT) end
+    for i, e in ipairs(lines) do Txt(e.text, x + 8, y + 20 + (i - 1) * rowH, e.color, Z.boxT) end
+    return nextY
+end
+DCUI:AddHud(function()
+    local vp = ctx.vp
+    if DCUI.Boot or not vp then return end
+    local y = floor(vp.Y * 0.35)
+    if modOn.value then y = panel("modalert", "Mod Alert", modLines, "No mods detected", 12, y) end
+    if cd.value then panel("cheatdet", "Cheat Detector", cheatLines, "No suspects", 12, y) end
+end)
+end
+
+---------------------------------------------------------------------------------------------
+-- TRACKERS (Quest)
+---------------------------------------------------------------------------------------------
+local tracker = combat:Section("Trackers", "Right")
+tracker:Toggle("Boss Tracker", false):SetVisible(not DCUI.GunGame)
+
+;(function()
+    local qOn = tracker:Toggle("Quest Tracker", false, nil, "Shows your active quests next to the menu")
+    qOn:SetVisible(not DCUI.GunGame)
+    local VERB = { Elimination = "Eliminate", HandOver = "Hand over", Explore = "Explore",
+        OpenContainer = "Open containers" }
+    local Q = { rows = {}, at = -99, busy = false }
+    local function title(name) return (name:gsub("(%l)(%u)", "%1 %2")) end
+    local CACHE = "DeltaCore/questtext.txt"
+    local words, ui = {}, {}
+    pcall(function()
+        for line in readfile(CACHE):gmatch("[^\n]+") do
+            local k, v = line:match("^(.-)=(.*)$")
+            if k then words[k] = v end
+        end
+    end)
+    local function key(quest, seed, obj) return quest .. "|" .. tostring(seed or "story") .. "|" .. obj end
+    local function findUi()
+        local j = Svc("Players").LocalPlayer.PlayerGui.MainGui.MainFrame:FindFirstChild("Journey")
+        if not j then return end
+        for _, o in ipairs(j:GetDescendants()) do
+            local n = o.Name
+            if n == "Description" and o.Parent and o.Parent.Name == "Quests" then ui.desc = o.ListFrame
+            elseif n == "InProgress" and o.Parent and o.Parent.Parent and o.Parent.Parent.Name == "Menu"
+                and o.Parent.Parent.Parent and o.Parent.Parent.Parent.Name == "Quests" then
+                ui.list = o.Frame
+            end
+        end
+    end
+    local seeds, done = {}, {}
+    local function readJourney()
+        if not (ui.desc and ui.list) then
+            if os.clock() < (ui.retryAt or 0) then return end
+            ui.retryAt = os.clock() + 30
+            findUi()
+        end
+        if not (ui.desc and ui.list) then return end
+        local okN, shown = pcall(function() return ui.desc.QuestName.Text end)
+        if not okN then ui.desc, ui.list = nil, nil return end
+        if shown == ui.lastShown then return end
+        ui.lastShown = shown
+        local folder
+        for _, b in ipairs(ui.list:GetChildren()) do
+            local lbl = b:FindFirstChild("TextLabel")
+            if lbl and b.Name ~= "Template" and lbl.Text:gsub("^%[.-%]%s*", "") == shown then folder = b.Name break end
+        end
+        if not folder then return end
+        local changed = false
+        for _, l in ipairs(ui.desc.Objectives:GetChildren()) do
+            if l.Name ~= "Template" and l.ClassName == "TextLabel" then
+                local t = l.Text:match("^%*%s*(.-)%s*%[[^%]]*%]%s*$")
+                t = t and t:gsub("^%([Oo]ptional%)%s*", "")
+                local k = key(folder, seeds[folder], l.Name)
+                if t and t ~= "" and words[k] ~= t then words[k], changed = t, true end
+            end
+        end
+        if changed then
+            local lines = {}
+            for k, v in pairs(words) do
+                local q, sd = k:match("^(.-)|(.-)|")
+                if sd == "story" or tostring(seeds[q]) == sd then lines[#lines + 1] = k .. "=" .. v
+                else words[k] = nil end
+            end
+            pcall(writefile, CACHE, table.concat(lines, "\n"))
+        end
+        return changed
+    end
+    local function refresh()
+        Q.busy = true
+        task.spawn(function()
+            local rows = {}
+            pcall(function()
+                local quests = Svc("ReplicatedStorage").Players[Svc("Players").LocalPlayer.Name]
+                    .Status.Journey.Quests
+                for _, quest in ipairs(quests:GetChildren()) do
+                    local skip = done[quest.Name]
+                    if not skip then pcall(function()
+                        local state = Attr(quest, "State")
+                        if state == "Complete" then done[quest.Name] = true end
+                        if state ~= "Active" then return end
+                        local seed = Attr(quest, "Seed")
+                        seeds[quest.Name] = seed
+                        local objs = {}
+                        for _, o in ipairs(quest:GetChildren()) do
+                            if not Attr(o, "Complete") then
+                                local typ = Attr(o, "Type")
+                                local amt = tonumber(Attr(o, "Amount"))
+                                local prog = tonumber(Attr(o, "Progress")) or 0
+                                objs[#objs + 1] = {
+                                    text = (words[key(quest.Name, seed, o.Name)] or words[key(quest.Name, seed, tostring(typ))]
+                                        or VERB[typ] or tostring(typ or o.Name))
+                                        .. (Attr(o, "Optional") and " (optional)" or ""),
+                                    prog = prog, amt = amt,
+                                }
+                            end
+                        end
+                        if #objs > 0 then rows[#rows + 1] = { head = title(quest.Name) }; for _, ob in ipairs(objs) do rows[#rows + 1] = ob end end
+                    end) end
+                    if not skip then Sleep() end
+                end
+            end)
+            local ok, changed = pcall(readJourney)
+            Q.rows, Q.at, Q.busy = rows, (ok and changed) and -99 or os.clock(), false
+        end)
+    end
     DCUI:AddHud(function(now)
-        if back then back = false; pcall(mousemoverel, -1, 0) end
-        if now < nextCheck then return end
-        nextCheck = now + 10
-        if not antiAfk.value or now - lastNudge < EVERY then return end
-        local okA, active = pcall(isrbxactive)
-        if okA and active and pcall(mousemoverel, 1, 0) then
-            back, lastNudge = true, now
+        if not (DCUI.Open and qOn.value) or DCUI.Boot or DCUI.GunGame then return end
+        if not Q.busy and now - Q.at > 2 then refresh() end
+        local vp = ctx.vp
+        local W = 330
+        local sp = DCUI.ServerBrowserOn and DCUI.InLobby and DCUI.SidePanel
+        local x = sp and sp.x or DCUI.X + DCUI.W + 8
+        if not sp and vp and x + W > vp.X then x = DCUI.X - W - 8 end
+        local y = sp and sp.bottom + 8 or DCUI.Y
+        local h = max(DCUI.Y + DCUI.H - y, 60)
+        Box3(x, y, W, h, T.Border, T.Bg, Z.win)
+        Rect(x, y, W, 2, T.Accent, Z.panel)
+        Txt("Quest Tracker", x + 8, y + 8, T.Text, Z.txt)
+        local rowH = FS + 7
+        local ry, last = y + 30, y + h - rowH - 4
+        if #Q.rows == 0 then Txt(Q.at < 0 and "loading..." or "No active quests", x + 10, ry, T.Dim, Z.txt) end
+        for _, r in ipairs(Q.rows) do
+            if ry > last then Txt("...", x + 10, ry, T.Dim, Z.txt) break end
+            if r.head then
+                Txt(fit(r.head, W - 20), x + 10, ry, T.Accent, Z.txt)
+            else
+                local count = r.amt and (r.prog .. "/" .. r.amt) or ""
+                Txt(fit("- " .. r.text, W - 40 - TW(count)), x + 18, ry, T.Text, Z.txt)
+                Txt(count, x + W - 10 - TW(count), ry, T.Sub, Z.txt)
+                if r.amt and r.amt > 0 then
+                    Rect(x + 18, ry + FS + 2, W - 28, 2, T.Row, Z.row)
+                    Rect(x + 18, ry + FS + 2, floor((W - 28) * clamp(r.prog / r.amt, 0, 1)), 2, T.Accent, Z.row + 1)
+                end
+            end
+            ry = ry + rowH
         end
     end)
 end)()
+if DCUI.GunGame then tracker:Label("Off in Gun Game") end
 
--- ═══════════════════════════════════════════════════════════════════════
--- ★ Autoload
--- ═══════════════════════════════════════════════════════════════════════
+---------------------------------------------------------------------------------------------
+-- INVENTORY VIEW + SERVER INVENTORY VIEW
+---------------------------------------------------------------------------------------------
+local invSec = combat:Section("Inventory View", "Right")
+do
+local INV_CATEGORY = {
+    ["ADAR15"]="Weapons",["AKM"]="Weapons",["AKMN"]="Weapons",["AsVal"]="Weapons",
+    ["DV2"]="Weapons",["FAL"]="Weapons",["FlareGun"]="Weapons",["GoldenMakarov"]="Weapons",
+    ["M4"]="Weapons",["M9XR7"]="Weapons",["MK23"]="Weapons",["MP443"]="Weapons",
+    ["MP5SD"]="Weapons",["Makarov"]="Weapons",["Mosin"]="Weapons",["PKM"]="Weapons",
+    ["PPSH41"]="Weapons",["R700"]="Weapons",["RPG7"]="Weapons",["SKS"]="Weapons",
+    ["SVD"]="Weapons",["Saiga12"]="Weapons",["TOZ106"]="Weapons",["TT33"]="Weapons",["VZ61"]="Weapons",
+    ["12gaAP"]="Ammo",["12gaBuckshot"]="Ammo",["12gaFlechette"]="Ammo",["12gaSlug"]="Ammo",
+    ["338AP"]="Ammo",["338T"]="Ammo",["45AP"]="Ammo",["45Tracer"]="Ammo",
+    ["556x45AP"]="Ammo",["556x45Tracer"]="Ammo",["762x25AP"]="Ammo",["762x25Tracer"]="Ammo",
+    ["762x39AP"]="Ammo",["762x39Tracer"]="Ammo",["762x51AP"]="Ammo",["762x51Tracer"]="Ammo",
+    ["762x54AP"]="Ammo",["762x54Tracer"]="Ammo",["9x18AP"]="Ammo",["9x18Tracer"]="Ammo",["9x18Z"]="Ammo",
+    ["9x19AP"]="Ammo",["9x19Tracer"]="Ammo",["9x39AP"]="Ammo",["9x39Z"]="Ammo",["PG7"]="Ammo",
+    ["AA2"]="Medical",["AI2"]="Medical",["AI4"]="Medical",["Bandage"]="Medical",
+    ["Defib"]="Medical",["IFAK"]="Medical",["Rags"]="Medical",["WoundDressing"]="Medical",
+    ["6B2"]="Armour",["6B23"]="Armour",["6B27"]="Armour",["6B43"]="Armour",["6B47"]="Armour",
+    ["6B5"]="Armour",["Altyn"]="Armour",["GP5"]="Armour",["IOTV4"]="Armour",["JPC"]="Armour",
+    ["SRO"]="Attachments",["HoloSight"]="Attachments",["ACOG"]="Attachments",["LPVO"]="Attachments",
+    ["KACSuppressor"]="Attachments",["SOCOM556"]="Attachments",["Flashlight"]="Attachments",
+    ["Beans"]="Food",["BloxyCola"]="Food",["ChocolateBar"]="Food",["WaterBottle"]="Food",["Tortilla"]="Food",
+    ["F1"]="Grenades",["M84"]="Grenades",["RGD5"]="Grenades",["RGO"]="Grenades",["PMN2"]="Grenades",
+    ["Attak5"]="Backpacks",["Smersh"]="Backpacks",["WastelandBackpack"]="Backpacks",
+    ["ATCKey"]="Keys",["BlueCard"]="Keys",["RedCard"]="Keys",["OrangeCard"]="Keys",["KeyChain"]="Keys",
+    ["AABattery"]="Valuables",["CPU"]="Valuables",["GPU"]="Valuables",["Gold50g"]="Valuables",
+    ["GoldWatch"]="Valuables",["Rubles"]="Valuables",["SSD"]="Valuables",["Smartphone"]="Valuables",
+    ["CopperCoil"]="Crafting",["DuctTape"]="Crafting",["Gunpowder"]="Crafting",["MetalChunks"]="Crafting",
+    ["RepairKit"]="Crafting",["WeaponParts"]="Crafting",["SteelPipe"]="Crafting",
+    ["CamoPants"]="Clothing",["CamoShirt"]="Clothing",["GorkaPants"]="Clothing",["GorkaShirt"]="Clothing",
+    ["AnarchyTomahawk"]="Melee",["ButterflyKnife"]="Melee",["Karambit"]="Melee",["Kukri"]="Melee",
+    ["Barricade"]="Misc",["Radio"]="Misc",["Sandbag"]="Misc",
+}
+local INV_STACK = { Ammo = true, Food = true, Medical = true, Grenades = true, Valuables = true, Misc = true }
+local INV_EXCLUDE = { Lighter = true, Pathfinder = true, EstonianBorderMap = true, DAGR = true, Radio = true }
+local INV_CATS = { "Weapons", "Melee", "Ammo", "Medical", "Food", "Grenades", "Armour", "Clothing",
+    "Backpacks", "Attachments", "Keys", "Valuables", "Misc" }
+local invShow = {}
+local function setShow(list) invShow = {}; for _, c in ipairs(list) do invShow[c] = true end end
+setShow(INV_CATS)
 
+local inv = invSec:Toggle("Inventory View", false, function(v) DCUI.InvViewOn = v and not DCUI.GunGame end,
+    "Shows the inventory of the player at your crosshair"):SetVisible(not DCUI.GunGame)
+invSec:Dropdown("Categories", INV_CATS, INV_CATS, true, setShow, "Pick which item types are listed"):DependsOn(inv):SetVisible(not DCUI.GunGame)
+if DCUI.GunGame then invSec:Label("Off in Gun Game") end
+
+DCUI.Amounts = { ttl = 30, by = {}, swept = 0 }
+function DCUI.StackAmount(item, name, now)
+    local A = DCUI.Amounts
+    local okA, addr = pcall(function() return item.Address end)
+    local c = okA and A.by[addr]
+    if c and c.name == name and now - c.at < A.ttl then return c.v end
+    local okG, amt = pcall(function() return Attr(item, "Amount") end)
+    local v = (okG and type(amt) == "number" and amt >= 1 and amt <= 10000) and amt or 1
+    if okA then A.by[addr] = { name = name, v = v, at = now } end
+    if now - A.swept > 60 then
+        A.swept = now
+        for k, e in pairs(A.by) do if now - e.at > A.ttl * 4 then A.by[k] = nil end end
+    end
+    return v
+end
+
+local IV = { rows = nil, name = nil, hy = nil, hAt = -99, recent = {} }
+local function walk(folder, depth, out, budget)
+    if depth > 4 or budget.left <= 0 then return 0 end
+    local okK, kids = pcall(function() return folder:GetChildren() end)
+    if not okK then return 0 end
+    local folderAddr = select(2, pcall(function() return folder.Address end))
+    local added = 0
+    for _, item in ipairs(kids) do
+        if budget.left <= 0 then break end
+        budget.left = budget.left - 1
+        local okN, name = pcall(function() return DCUI.Mem.childOf(item.Address, folderAddr) and item.Name or nil end)
+        okN = okN and type(name) == "string"
+        local cat = okN and (INV_CATEGORY[name] or "Misc")
+        if okN and name ~= "" and not INV_EXCLUDE[name] and cat ~= "Crafting" then
+            local okS, sub = pcall(function() return item:FindFirstChild("Inventory") end)
+            if okS and sub then
+                local at = #out + 1
+                out[at] = { text = name, depth = depth, head = true }
+                local got = walk(sub, depth + 1, out, budget)
+                if got == 0 and not invShow[cat] then out[at] = nil else added = added + 1 + got end
+            elseif invShow[cat] then
+                local suffix = ""
+                if INV_STACK[cat] then
+                    local amt = DCUI.StackAmount(item, name, budget.now)
+                    if amt > 1 then suffix = " x" .. amt end
+                end
+                out[#out + 1] = { text = (depth > 0 and "- " or "") .. name .. suffix, depth = depth }
+                added = added + 1
+            end
+        end
+    end
+    return added
+end
+
+DCUI.Loop("inventory view", function()
+    while not DCUI.dead do
+        if not DCUI.Boot and inv.value and not DCUI.GunGame then
+            local th = DCUI.TargetHud
+            local t = th and th.cur
+            local now = os.clock()
+            if t and t.name ~= IV.name then
+                local r = IV.recent[t.name]
+                if r and now - r.at < 3 then
+                    IV.name, IV.rows = t.name, r.rows
+                elseif DCUI.TargetsStale() then
+                else
+                    local ok, node = pcall(DCUI.PD.inventory, t.name)
+                    if ok and node then
+                        local rows = {}
+                        walk(node, 0, rows, { left = 80, now = now })
+                        IV.name, IV.rows = t.name, rows
+                        IV.recent[t.name] = { rows = rows, at = now }
+                        for n, e in pairs(IV.recent) do if now - e.at > 3 then IV.recent[n] = nil end end
+                    end
+                end
+            elseif not t then
+                IV.name, IV.rows = nil, nil
+            end
+            if now - IV.hAt > 5 then
+                IV.hAt = now
+                pcall(function()
+                    local h = Svc("Players").LocalPlayer.PlayerGui.MainGui.MainFrame
+                        .Notifications.StatusEffects.Hunger
+                    IV.hy = floor(h.AbsolutePosition.Y) + 40
+                end)
+            end
+        else
+            IV.name, IV.rows = nil, nil
+        end
+        Sleep(0.05)
+    end
+end)
+
+DCUI:AddHud(function()
+    local vp = ctx.vp
+    if DCUI.Boot or not vp or not inv.value or DCUI.GunGame then return end
+    local th = DCUI.TargetHud
+    local cur = th and th.cur
+    local rows, name = IV.rows, IV.name
+    if not cur or cur.name ~= name then rows = nil end
+    local y0 = IV.hy or 240
+    if not rows then
+        if DCUI.Open then
+            local w, h = 200, 22
+            local x, y = DCUI.HudPlace("invview", vp.X - w - 12, y0, w, h)
+            Box3(x, y, w, h, T.Border, T.Bg, Z.box, 0.6)
+            Txt("Inventory View (drag to move)", x + 8, y + 4, T.Sub, Z.boxT, false, 0.6)
+        end
+        return
+    end
+    local rowH = FS + 3
+    local w = max(160, TW(name) + 16)
+    for _, r in ipairs(rows) do w = max(w, TW(r.text) + 16 + r.depth * 14) end
+    local h = 26 + max(#rows, 1) * rowH + 4
+    local x, y = DCUI.HudPlace("invview", vp.X - w - 12, y0, w, h)
+    Box3(x, y, w, h, T.Border, T.Bg, Z.box)
+    Rect(x, y, w, 1, T.Accent, Z.boxC)
+    Txt(name, x + 8, y + 4, T.Text, Z.boxT)
+    Line(x + 1, y + 21, x + w - 1, y + 21, T.Border, Z.boxC)
+    if #rows == 0 then Txt("(empty)", x + 8, y + 26, T.Sub, Z.boxT) end
+    for i, r in ipairs(rows) do
+        local ry = y + 26 + (i - 1) * rowH
+        if r.head then
+            Rect(x + 4 + r.depth * 14, ry - 1, w - 8 - r.depth * 14, rowH, T.Row, Z.boxC)
+            Rect(x + 4 + r.depth * 14, ry - 1, 2, rowH, T.Accent, Z.boxC + 1)
+        end
+        Txt(r.text, x + 8 + r.depth * 14 + (r.head and 2 or 0), ry, T.Text, Z.boxT)
+    end
+end)
+
+-- Server Inventory View
+local svOn = invSec:Toggle("Server Inventory View", false, nil, "Lists the gear of every player on the server"):SetVisible(not DCUI.GunGame)
+local CAT_ORDER = {}
+for i, c in ipairs(INV_CATS) do CAT_ORDER[c] = i end
+local SV_ITEMS = {}
+for name, cat in pairs(INV_CATEGORY) do
+    if cat ~= "Crafting" and not INV_EXCLUDE[name] then SV_ITEMS[#SV_ITEMS + 1] = name end
+end
+table.sort(SV_ITEMS, function(a, b)
+    local ca, cb = CAT_ORDER[INV_CATEGORY[a]] or 99, CAT_ORDER[INV_CATEGORY[b]] or 99
+    if ca ~= cb then return ca < cb end
+    return a:lower() < b:lower()
+end)
+local seenFile = DCUI.Folder .. "\\items_seen.txt"
+local SV_KNOWN = {}
+for _, n in ipairs(SV_ITEMS) do SV_KNOWN[n] = true end
+pcall(function()
+    for n in readfile(seenFile):gmatch("[^\r\n]+") do
+        if not SV_KNOWN[n] and not INV_EXCLUDE[n] then SV_KNOWN[n] = true; SV_ITEMS[#SV_ITEMS + 1] = n end
+    end
+end)
+local seenExtra = {}
+for i = #SV_ITEMS, 1, -1 do if INV_CATEGORY[SV_ITEMS[i]] then break end seenExtra[#seenExtra + 1] = SV_ITEMS[i] end
+local svShow = {}
+local function setSv(list) svShow = {}; for _, n in ipairs(list) do svShow[n] = true end end
+local svList = invSec:Dropdown("Server Items", {}, SV_ITEMS, true, setSv, "Pick which items the server list shows"):DependsOn(svOn):SetVisible(not DCUI.GunGame)
+svList.ddMax = 20
+svList.allChoices = SV_ITEMS
+local function addSeen(name)
+    if SV_KNOWN[name] then return end
+    SV_KNOWN[name] = true
+    SV_ITEMS[#SV_ITEMS + 1] = name
+    seenExtra[#seenExtra + 1] = name
+    pcall(writefile, seenFile, table.concat(seenExtra, "\n"))
+    svList.lastQ = nil
+end
+local find = invSec:Textbox("Find Item", "", nil, "Type to filter the Server Items list"):DependsOn(svOn):SetVisible(not DCUI.GunGame)
+find.noSave = true
+DCUI:AddHud(function()
+    if not svOn.value then return end
+    local q = (DCUI.focus == find and find.buf or find.value) or ""
+    q = q:lower()
+    if q == svList.lastQ then return end
+    svList.lastQ = q
+    if q == "" then svList:UpdateChoices(SV_ITEMS) return end
+    local out = {}
+    for _, n in ipairs(SV_ITEMS) do
+        if n:lower():find(q, 1, true) then out[#out + 1] = n end
+    end
+    svList:UpdateChoices(out)
+end)
+invSec:Button("Clear Items", function()
+    local out = {}
+    for _, n in ipairs(svList.value) do if not listHas(svList.choices, n) then out[#out + 1] = n end end
+    svList:Set(out)
+end):DependsOn(svOn):SetVisible(not DCUI.GunGame)
+
+local SV = { names = {}, idx = 0 }
+local function collect(folder, depth, counts, budget)
+    if depth > 4 or budget.left <= 0 then return end
+    local okK, kids = pcall(function() return folder:GetChildren() end)
+    if not okK then return end
+    local folderAddr = select(2, pcall(function() return folder.Address end))
+    for _, item in ipairs(kids) do
+        if budget.left <= 0 then return end
+        budget.left = budget.left - 1
+        local okN, name = pcall(function() return DCUI.Mem.childOf(item.Address, folderAddr) and item.Name or nil end)
+        if okN and type(name) == "string" and name ~= "" and not INV_EXCLUDE[name] then
+            local n = 1
+            if INV_STACK[INV_CATEGORY[name] or "Misc"] then n = DCUI.StackAmount(item, name, budget.now) end
+            counts[name] = (counts[name] or 0) + n
+            local okS, sub = pcall(function() return item:FindFirstChild("Inventory") end)
+            if okS and sub then collect(sub, depth + 1, counts, budget) end
+        end
+    end
+end
+DCUI.Loop("server inventory", function()
+    while not DCUI.dead do
+        if not DCUI.Boot and svOn.value and not DCUI.GunGame then
+            local okP, list = pcall(function()
+                local me, out = Svc("Players").LocalPlayer.Name, {}
+                for _, pl in ipairs((DCUI.PlayerList())) do
+                    local n = pl.Name
+                    if n ~= me then out[#out + 1] = n end
+                end
+                return out
+            end)
+            if okP then
+                local live = {}
+                for _, n in ipairs(list) do live[n] = true end
+                for n in pairs(SV.names) do if not live[n] then SV.names[n] = nil end end
+                table.sort(list, function(a, b) return a:lower() < b:lower() end)
+                SV.order = list
+                if #list > 0 and not DCUI.TargetsStale() then
+                    SV.idx = SV.idx % #list + 1
+                    local who = list[SV.idx]
+                    local ok, node = pcall(DCUI.PD.inventory, who)
+                    if ok and node then
+                        local counts = {}
+                        local now = os.clock()
+                        collect(node, 0, counts, { left = 150, now = now })
+                        local items = {}
+                        for name, n in pairs(counts) do
+                            local cat = INV_CATEGORY[name] or "Misc"
+                            if cat ~= "Crafting" then
+                                items[#items + 1] = { name = name, cat = cat, n = n }
+                                if not INV_CATEGORY[name] then addSeen(name) end
+                            end
+                        end
+                        table.sort(items, function(a, b)
+                            local ca, cb = CAT_ORDER[a.cat] or 99, CAT_ORDER[b.cat] or 99
+                            if ca ~= cb then return ca < cb end
+                            return a.name < b.name
+                        end)
+                        SV.names[who] = { items = items }
+                    end
+                end
+            end
+            Sleep(0.3)
+        else
+            SV.names, SV.order, SV.idx = {}, nil, 0
+            Sleep(0.25)
+        end
+    end
+end)
+DCUI:AddHud(function()
+    local vp = ctx.vp
+    if DCUI.Boot or not vp or not svOn.value or DCUI.GunGame then return end
+    local order = SV.order or {}
+    local rows, shown = {}, 0
+    for _, who in ipairs(order) do
+        local e = SV.names[who]
+        if e then
+            local first = true
+            for _, it in ipairs(e.items) do
+                if svShow[it.name] then
+                    if first then rows[#rows + 1] = { text = who, head = true }; first = false; shown = shown + 1 end
+                    rows[#rows + 1] = { text = "- " .. it.name .. (it.n > 1 and (" x" .. it.n) or "") }
+                end
+            end
+        end
+    end
+    local title = "Server Inventory (" .. shown .. "/" .. #order .. ")"
+    local rowH = FS + 3
+    local w = max(160, TW(title) + 16)
+    for _, r in ipairs(rows) do w = max(w, TW(r.text) + 16 + (r.head and 0 or 14)) end
+    local h = 26 + max(#rows, 1) * rowH + 4
+    local x, y = DCUI.HudPlace("svinv", 12, 220, w, h)
+    Box3(x, y, w, h, T.Border, T.Bg, Z.box)
+    Rect(x, y, w, 1, T.Accent, Z.boxC)
+    Txt(title, x + 8, y + 4, T.Text, Z.boxT)
+    Line(x + 1, y + 21, x + w - 1, y + 21, T.Border, Z.boxC)
+    if #rows == 0 then
+        local msg = #order == 0 and "(no other players)"
+            or (next(svShow) == nil and "(tick items in Server Items)" or "(nobody has the picked items)")
+        Txt(msg, x + 8, y + 26, T.Sub, Z.boxT)
+    end
+    for i, r in ipairs(rows) do
+        local ry = y + 26 + (i - 1) * rowH
+        if r.head then
+            Rect(x + 4, ry - 1, w - 8, rowH, T.Row, Z.boxC)
+            Rect(x + 4, ry - 1, 2, rowH, T.Accent, Z.boxC + 1)
+            Txt(r.text, x + 10, ry, T.Text, Z.boxT)
+        else
+            Txt(r.text, x + 8 + 14, ry, T.Text, Z.boxT)
+        end
+    end
+end)
+end
+
+---------------------------------------------------------------------------------------------
+-- PLAYERS ON MAP
+---------------------------------------------------------------------------------------------
+function DCUI.MapPoint(wx, wz, fx, fy, fw, fh, sizeReal)
+    return fx + fw * (0.5 + (wx - 208) / sizeReal), fy + fh * (0.5 + (wz + 203) / sizeReal)
+end
+if not DCUI.VisualsOff then (function()
+    local sec = vis:Section("Map", "Left")
+    local on = sec:Toggle("Players On Map", false, nil,
+        "Shows you and every player in the server on the game's map while it is open"):SetVisible(not DCUI.GunGame)
+    local names = sec:Toggle("Show Names", true, nil, "Names beside the dots"):DependsOn(on):SetVisible(not DCUI.GunGame)
+    sec:Toggle("Render Players", true, function(v) DCUI.FarOn = v end,
+        "Also shows players the game has not rendered: map dots, All tracers and the Target HUD")
+        :SetVisible(not DCUI.GunGame)
+    local dotCol = sec:Colorpicker("Dot Color", RGB(255, 70, 70), nil, "Other players' dots"):DependsOn(on):SetVisible(not DCUI.GunGame)
+    local VISIBLE = DCUI.Mem.GUI_VISIBLE
+    local BLACK, WHITE = Color3.new(0, 0, 0), Color3.new(1, 1, 1)
+    local frame, sizeReal, nextLook = nil, nil, 0
+    local me, nextRead = nil, 0
+    local slotOf, nextOwn = {}, 0
+    local function ownsMap()
+        local inv = DCUI.PD.inventory(Svc("Players").LocalPlayer.Name)
+        if not inv then return false end
+        for _, it in ipairs(inv:GetChildren()) do
+            local name = it.Name
+            local slot = slotOf[name]
+            if slot == nil then
+                local okS, v = pcall(function() return Attr(it.Value.ItemProperties, "SlotType") end)
+                if okS then slot = v or false; slotOf[name] = slot end
+            end
+            if slot == "EquipmentMap" or (slot == "EquipmentGPS" and name == "PDA") then return true end
+        end
+        return false
+    end
+    DCUI:AddHud(function(now)
+        if DCUI.GunGame then return end
+        if now >= nextOwn then
+            nextOwn = now + 2
+            local okO, has = pcall(ownsMap)
+            if okO then on:SetDisabled(not has, "Needs a map or a PDA in your inventory") end
+        end
+        if not on.value or on.disabled then return end
+        if now >= nextLook then
+            nextLook = now + 0.2
+            local wasOpen = frame ~= nil
+            frame = nil
+            pcall(function()
+                local mf = Svc("Players").LocalPlayer.PlayerGui.MainGui.MainFrame.MapFrame
+                if memory_read("byte", mf.Address + VISIBLE) ~= 1 then return end
+                local f = mf.MainFrame
+                if not wasOpen or not sizeReal then
+                    sizeReal = nil
+                    for _, m in ipairs(f.Maps:GetChildren()) do
+                        if memory_read("byte", m.Address + VISIBLE) == 1 then
+                            local v = Attr(m, "SizeReal")
+                            if type(v) == "number" and v > 0 then sizeReal = v end
+                        end
+                    end
+                end
+                frame = f
+            end)
+        end
+        if not frame or not sizeReal then return end
+        if now >= nextRead then
+            nextRead = now + 0.2
+            me = nil
+            pcall(function()
+                local p = Svc("Players").LocalPlayer.Character.HumanoidRootPart.Position
+                me = { x = p.X, z = p.Z }
+            end)
+        end
+        local okF, fp, fs = pcall(function() return frame.AbsolutePosition, frame.AbsoluteSize end)
+        if not okF or not fp or not fs or fs.X <= 0 then return end
+        local col = dotCol.value
+        local function dot(wx, wz, c, text, a)
+            local x, y = DCUI.MapPoint(wx, wz, fp.X, fp.Y, fs.X, fs.Y, sizeReal)
+            if x < fp.X or x > fp.X + fs.X or y < fp.Y or y > fp.Y + fs.Y then return end
+            x, y = floor(x), floor(y)
+            Rect(x - 4, y - 4, 8, 8, BLACK, Z.box, a)
+            Rect(x - 3, y - 3, 6, 6, c, Z.boxC, a)
+            if text then Txt(text, x + 7, y - 7, c, Z.boxT, false, a) end
+        end
+        local farOn, clock = DCUI.FarOn, os.clock()
+        for name, p in pairs(DCUI.ServerPos.get()) do
+            if (farOn or not p.far) and not (p.out and clock - (p.outSince or -math.huge) >= 15) then
+                dot(p.x, p.z, col, names.value and name or nil, p.out and 0.4 or nil)
+            end
+        end
+        if me then dot(me.x, me.z, WHITE, "You") end
+    end)
+end)() end
+
+---------------------------------------------------------------------------------------------
+-- CROSSHAIR
+---------------------------------------------------------------------------------------------
+if not DCUI.VisualsOff then (function()
+    local ch = vis:Section("Crosshair", "Left")
+    local on = ch:Toggle("Crosshair", false, nil, "Draws your own crosshair in the middle of the screen")
+    local style = ch:Dropdown("Style", { "Cross" }, { "Cross", "Dot", "Circle", "Cross + Dot", "Circle + Dot", "T Shape" }, false):DependsOn(on)
+    local size = ch:Slider("Size", 6, 1, 1, 40, "px", nil, "Arm length, or the circle's radius"):DependsOn(on)
+    local gap = ch:Slider("Gap", 4, 1, 0, 30, "px", nil, "Space between the centre and the arms"):DependsOn(on)
+    local thick = ch:Slider("Thickness", 2, 1, 1, 6, "px"):DependsOn(on)
+    local spin = ch:Slider("Spin Speed", 0, 10, 0, 720, "deg/s", nil, "Turns the arms; 0 = still"):DependsOn(on)
+    local color = ch:Colorpicker("Color", RGB(255, 255, 255)):DependsOn(on)
+    local outline = ch:Toggle("Outline", true):DependsOn(on)
+    local outlineColor = ch:Colorpicker("Outline Color", RGB(0, 0, 0)):DependsOn(outline)
+    local function bar(x, y, w, h)
+        if outline.value then Rect(x - 1, y - 1, w + 2, h + 2, outlineColor.value, Z.box - 1) end
+        Rect(x, y, w, h, color.value, Z.box)
+    end
+    DCUI:AddHud(function()
+        local vp = ctx.vp
+        if not (on.value and vp) or DCUI.Boot then return end
+        local cx, cy = floor(vp.X / 2), floor(vp.Y / 2)
+        local s, g, t = size.value, gap.value, thick.value
+        local half = floor(t / 2)
+        local kind = style.value[1] or "Cross"
+        if kind == "Circle" or kind == "Circle + Dot" then
+            if outline.value then Circ(cx, cy, s, outlineColor.value, Z.box - 1, 1, t + 2) end
+            Circ(cx, cy, s, color.value, Z.box, 1, t)
+        end
+        if kind == "Cross" or kind == "Cross + Dot" or kind == "T Shape" then
+            if spin.value > 0 then
+                local turn = math.rad((os.clock() * spin.value) % 360)
+                local r0 = g + half
+                for k = 0, 3 do
+                    if not (kind == "T Shape" and k == 3) then
+                        local c, sn = math.cos(turn + k * math.pi / 2), math.sin(turn + k * math.pi / 2)
+                        local x1, y1, x2, y2 = cx + c * r0, cy + sn * r0, cx + c * (r0 + s), cy + sn * (r0 + s)
+                        if outline.value then Line(x1 - c, y1 - sn, x2 + c, y2 + sn, outlineColor.value, Z.box - 1, 1, t + 2) end
+                        Line(x1, y1, x2, y2, color.value, Z.box, 1, t)
+                    end
+                end
+            else
+                bar(cx - half - g - s, cy - half, s, t)
+                bar(cx + g + t - half, cy - half, s, t)
+                bar(cx - half, cy + g + t - half, t, s)
+                if kind ~= "T Shape" then bar(cx - half, cy - half - g - s, t, s) end
+            end
+        end
+        if kind == "Dot" or kind == "Cross + Dot" or kind == "Circle + Dot" then
+            bar(cx - half, cy - half, t, t)
+        end
+    end)
+end)() end
+
+---------------------------------------------------------------------------------------------
+-- SKIN CHANGER
+---------------------------------------------------------------------------------------------
+if not DCUI.VisualsOff then (function()
+    local sk = vis:Section("Skin Changer", "Right")
+    local soon = false
+    local skOn = sk:Toggle("Enabled", false, function() soon = true end, "Changes the skin of your items. Only you see it")
+    local showWin = sk:Toggle("Skin Window", false, function() soon = true end, "Opens a window with your items and their skins")
+    local FILE = DCUI.Folder .. "\\skins.txt"
+    local choice, orig = {}, {}
+    local origPart = {}
+    pcall(function()
+        for line in readfile(FILE):gmatch("[^\r\n]+") do
+            local name, skin = line:match("^(.-)\t(.+)$")
+            if name then choice[name] = skin end
+        end
+    end)
+    local function save()
+        local lines = {}
+        for n, sv in pairs(choice) do lines[#lines + 1] = n .. "\t" .. sv end
+        pcall(writefile, FILE, table.concat(lines, "\n"))
+    end
+    local function folders()
+        local RS = Svc("ReplicatedStorage")
+        local players = RS:FindFirstChild("Players")
+        local node = players and players:FindFirstChild(Svc("Players").LocalPlayer.Name)
+        return node and node:FindFirstChild("Inventory"), RS:FindFirstChild("Skins")
+    end
+    local skinLists = {}
+    local function skinsOf(name)
+        if not skinLists[name] then
+            local _, skins = folders()
+            local folder = skins and skins:FindFirstChild(name)
+            if not folder then return {} end
+            local list = {}
+            for _, c in ipairs(folder:GetChildren()) do list[#list + 1] = c.Name end
+            table.sort(list)
+            skinLists[name] = list
+        end
+        return skinLists[name]
+    end
+    local tagged, taggedCount = {}, 0
+    local function listsSkin(item)
+        local addr = item.Address
+        if tagged[addr] then return true end
+        local okA, list = pcall(function() return item:GetAttributes() end)
+        if okA and type(list) == "table" then
+            for _, attr in pairs(list) do
+                if attr == "Skin" then
+                    if taggedCount >= 300 then tagged, taggedCount = {}, 0 end
+                    tagged[addr], taggedCount = true, taggedCount + 1
+                    return true
+                end
+            end
+        end
+        return false
+    end
+    local function sync(spread)
+        local inv, skins = folders()
+        local list, seen = {}, {}
+        if not (inv and skins) then return list end
+        local kids = inv:GetChildren()
+        for i = 1, #kids do
+            local item = kids[i]
+            local name = item.Name
+            local folder = skins:FindFirstChild(name)
+            if folder then
+                local cur = Attr(item, "Skin")
+                local entry
+                if type(cur) == "string" and listsSkin(item) and folder:FindFirstChild(cur) then
+                    local want = orig[name]
+                    if skOn.value and choice[name] then want = choice[name] end
+                    if want and cur ~= want and folder:FindFirstChild(want) then
+                        if orig[name] == nil then orig[name] = cur end
+                        item:SetAttribute("Skin", want)
+                        cur = want
+                    end
+                    entry = { name = name, cur = cur }
+                    local att = (next(origPart) or skOn.value) and item:FindFirstChild("Attachments")
+                    for _, part in ipairs(att and att:GetChildren() or {}) do
+                        local pf = skins:FindFirstChild(part.Name)
+                        local pcur = pf and Attr(part, "Skin")
+                        if type(pcur) == "string" and listsSkin(part) and pf:FindFirstChild(pcur) then
+                            local key = name .. "/" .. part.Name
+                            local pwant = origPart[key]
+                            local picked = skOn.value and choice[name]
+                            if picked and pf:FindFirstChild(picked) then pwant = picked end
+                            if pwant and pcur ~= pwant then
+                                if origPart[key] == nil then origPart[key] = pcur end
+                                part:SetAttribute("Skin", pwant)
+                            end
+                        end
+                    end
+                elseif folder:FindFirstChild("Default") and not listsSkin(item) then
+                    entry = { name = name, locked = true }
+                end
+                if entry and not seen[name] then
+                    seen[name] = true
+                    list[#list + 1] = entry
+                end
+                if spread and i < #kids then
+                    Sleep(0.001)
+                    if DCUI.dead or DCUI.serverLeft then return nil end
+                    inv, skins = folders()
+                    local again = inv and skins and inv:GetChildren()
+                    if not again or #again ~= #kids then return nil end
+                    kids = again
+                end
+            end
+        end
+        table.sort(list, function(p, q)
+            if (p.locked or false) ~= (q.locked or false) then return not p.locked end
+            return p.name < q.name
+        end)
+        return list
+    end
+    local panel = { items = {}, sel = nil, ipage = 0, spage = 0 }
+    local function refresh()
+        local ok, list = pcall(sync, true)
+        if ok and list then panel.items = list end
+    end
+    local function pick(name, skin)
+        choice[name] = skin
+        save()
+        if skin and not skOn.value then skOn:Set(true) end
+        soon = true
+    end
+    local function needsUnlock(item, skins)
+        local folder = skins:FindFirstChild(item.Name)
+        if not (folder and folder:FindFirstChild("Default")) then return false end
+        if not listsSkin(item) then return true end
+        if (orig[item.Name] or Attr(item, "Skin")) ~= "Default" then return false end
+        local att = item:FindFirstChild("Attachments")
+        for _, part in ipairs(att and att:GetChildren() or {}) do
+            local pf = skins:FindFirstChild(part.Name)
+            if pf and pf:FindFirstChild("Default") and not listsSkin(part) then
+                local okS, slot = pcall(function() return Attr(part.Value.ItemProperties, "SlotType") end)
+                if not (okS and slot == "Magazine") then return true end
+            end
+        end
+        return false
+    end
+    local function unlock(only)
+        local inv, skins = folders()
+        local remotes = Svc("ReplicatedStorage"):FindFirstChild("Remotes")
+        local remote = remotes and remotes:FindFirstChild("ChangeSkin")
+        if not DCUI.HybridOn() then
+            DCUI:Notify("Skin Changer", "Unlocking needs Matcha's Hybrid Mode", 4, "warning")
+            return
+        end
+        if not (inv and skins and remote) then DCUI:Notify("Skin Changer", "Inventory not found", 3, "warning") return end
+        task.spawn(function()
+            local done, failed = 0, 0
+            for _, item in ipairs(inv:GetChildren()) do
+                if (only == nil or item.Name == only) and needsUnlock(item, skins) then
+                    local okI, res = pcall(function() return remote:InvokeServer(item, "Default", true) end)
+                    if okI and res then done = done + 1 else failed = failed + 1 end
+                    Sleep(0.25)
+                end
+            end
+            Sleep(1)
+            soon = true
+            DCUI:Notify("Skin Changer", done .. " unlocked" .. (failed > 0 and (", " .. failed .. " refused") or ""), 4)
+        end)
+    end
+    local function button(label, x, y, w, h)
+        local hv = hover(x, y, w, h)
+        Box3(x, y, w, h, T.Border, hv and T.Hover or T.Row, Z.row)
+        Txt(label, x + w / 2, y + floor((h - FS) / 2), T.Text, Z.txt, true)
+        return hv and takeClick()
+    end
+    local function pager(page, count, rows, x, y)
+        local pages = math.max(1, math.ceil(count / rows))
+        page = clamp(page, 0, pages - 1)
+        if pages > 1 then
+            if button("-", x, y, 22, 18) then page = math.max(0, page - 1) end
+            Txt((page + 1) .. "/" .. pages, x + 44, y + 2, T.Sub, Z.txt, true)
+            if button("+", x + 66, y, 22, 18) then page = math.min(pages - 1, page + 1) end
+        end
+        return page
+    end
+    DCUI:AddHud(function()
+        if not (DCUI.Open and showWin.value) or DCUI.Boot then return end
+        local ROWS, rowH = 10, FS + 7
+        local W, LW = DCUI.W, 200
+        local H = 54 + ROWS * rowH + 26 + 30
+        local vp = ctx.vp
+        local y0 = DCUI.Y + DCUI.H + 8
+        if vp and y0 + H > vp.Y and DCUI.Y - H - 8 >= 0 then y0 = DCUI.Y - H - 8 end
+        local x, y = DCUI.HudPlace("skins", DCUI.X, y0, W, 26)
+        Box3(x, y, W, H, T.Border, T.Bg, Z.panel)
+        Rect(x, y, W, 2, T.Accent, Z.panel)
+        Txt("Skin Changer", x + 8, y + 8, T.Text, Z.txt)
+        local state = skOn.value and "on" or "off: click a skin to switch on"
+        Txt(state, x + W - 8 - TW(state), y + 8, skOn.value and T.Ok or T.Dim, Z.txt)
+        local top = y + 30
+        Txt("Your items", x + 8, top, T.Sub, Z.txt)
+        local ry = top + 20
+        panel.ipage = clamp(panel.ipage, 0, math.max(0, math.ceil(#panel.items / ROWS) - 1))
+        local selEntry
+        for _, e in ipairs(panel.items) do if e.name == panel.sel and not e.locked then selEntry = e end end
+        for i = 1, ROWS do
+            local e = panel.items[panel.ipage * ROWS + i]
+            if not e then break end
+            local yy = ry + (i - 1) * rowH
+            local hv = hover(x + 4, yy, LW, rowH)
+            if e == selEntry then Rect(x + 4, yy, LW, rowH, T.Accent, Z.row, 0.35)
+            elseif hv then Rect(x + 4, yy, LW, rowH, T.Hover, Z.row) end
+            local right = e.locked and "locked" or e.cur
+            local rwid = math.min(TW(right), 84)
+            Txt(fit(e.name, LW - rwid - 22), x + 10, yy + 3, e.locked and T.Dim or T.Text, Z.txt)
+            Txt(fit(right, 84), x + LW - rwid, yy + 3, e.locked and T.Dim or T.Sub, Z.txt)
+            if hv and takeClick() then
+                if e.locked then unlock(e.name) else panel.sel, panel.spage = e.name, 0 end
+            end
+        end
+        if #panel.items == 0 then Txt("No items with skins found", x + 10, ry + 3, T.Dim, Z.txt) end
+        local py = ry + ROWS * rowH + 4
+        panel.ipage = pager(panel.ipage, #panel.items, ROWS, x + 8, py)
+        local rx, RW = x + LW + 14, W - LW - 22
+        Txt(selEntry and ("Skins for " .. fit(selEntry.name, RW - TW("Skins for ") - 4)) or "Pick an item", rx, top, T.Sub, Z.txt)
+        if selEntry then
+            local skins = skinsOf(selEntry.name)
+            local total = #skins + 1
+            panel.spage = clamp(panel.spage, 0, math.max(0, math.ceil(total / ROWS) - 1))
+            for i = 1, ROWS do
+                local n = panel.spage * ROWS + i
+                if n > total then break end
+                local skin = n > 1 and skins[n - 1] or nil
+                local yy = ry + (i - 1) * rowH
+                local hv = hover(rx - 4, yy, RW, rowH)
+                local picked = skin ~= nil and choice[selEntry.name] == skin and skOn.value
+                if picked then Rect(rx - 4, yy, RW, rowH, T.Accent, Z.row, 0.35)
+                elseif hv then Rect(rx - 4, yy, RW, rowH, T.Hover, Z.row) end
+                local label = skin or ("Game's own" .. (orig[selEntry.name] and (" (" .. orig[selEntry.name] .. ")") or ""))
+                Txt(fit(label, RW - 12), rx + 2, yy + 3, skin and T.Text or T.Sub, Z.txt)
+                if hv and takeClick() then pick(selEntry.name, skin) end
+            end
+            panel.spage = pager(panel.spage, total, ROWS, rx, py)
+        end
+        local by = py + 26
+        local uw = TW("Unlock All (Hybrid Needed)") + 14
+        if button("Unlock All (Hybrid Needed)", x + 8, by, uw, 20) then unlock(nil) end
+        local rw = TW("Reset All") + 14
+        if button("Reset All", x + W - 8 - rw, by, rw, 20) then
+            choice = {}
+            save()
+            soon = true
+        end
+    end)
+    DCUI.OnUnload[#DCUI.OnUnload + 1] = function()
+        if DCUI.serverLeft then return end
+        skOn.value = false
+        pcall(sync)
+    end
+    local function signature()
+        local inv = folders()
+        local t = {}
+        for _, item in ipairs(inv and inv:GetChildren() or {}) do
+            t[#t + 1] = item.Address
+            local att = item:FindFirstChild("Attachments")
+            for _, part in ipairs(att and att:GetChildren() or {}) do t[#t + 1] = part.Address end
+        end
+        return table.concat(t, ",")
+    end
+    DCUI.Loop("skin changer", function()
+        local sig, fullAt = nil, 0
+        while not DCUI.dead do
+            if not DCUI.Boot and (skOn.value or next(orig) or next(origPart) or (showWin.value and DCUI.Open)) then
+                local now = os.clock()
+                local okS, s = pcall(signature)
+                local every = (showWin.value and DCUI.Open) and 3 or 15
+                if soon or not okS or s ~= sig or now - fullAt >= every then
+                    sig, fullAt = okS and s or nil, now
+                    refresh()
+                end
+            end
+            soon = false
+            for _ = 1, 12 do
+                if soon or DCUI.dead then break end
+                Sleep(0.25)
+            end
+        end
+    end)
+end)() end
+
+---------------------------------------------------------------------------------------------
+-- BULLET TRACERS rows
+---------------------------------------------------------------------------------------------
+if not DCUI.VisualsOff then (function()
+    local bt = vis:Section("Bullet Tracers", "Right")
+    local T = DCUI.ShotTracers
+    T.on = bt:Toggle("Enabled", false, nil, "Draws the path of each shot you fire")
+    T.color = bt:Colorpicker("Color", RGB(255, 200, 60)):DependsOn(T.on)
+    T.time = bt:Slider("Time", 1.5, 0.1, 0.3, 5, "s", nil, "How long each line stays"):DependsOn(T.on)
+    T.thick = bt:Slider("Thickness", 1, 1, 1, 3, "px"):DependsOn(T.on)
+    T.glow = bt:Toggle("Glow", false, nil, "Soft wider line under each tracer"):DependsOn(T.on)
+    T.glowColor = bt:Colorpicker("Glow Color", RGB(255, 140, 0)):DependsOn(T.glow)
+end)() end
+
+---------------------------------------------------------------------------------------------
+-- SUICIDE
+---------------------------------------------------------------------------------------------
+local sks = combat:Section("Suicide", "Right")
+local conf = sks:Toggle("Require Confirm", true)
+local armedUntil = 0
+local function suicide()
+    if conf.value and os.clock() > armedUntil then
+        armedUntil = os.clock() + 3
+        DCUI:Notify("Suicide", "Press again within 3 s to confirm", 3, "warning")
+        return
+    end
+    armedUntil = 0
+    local W = DCUI.World
+    local off = W and W.ok and W.Hum and W.Hum.Health
+    if not off then DCUI:Notify("Suicide", "No Health offset for this Roblox version", 4, "error") return end
+    local ok = pcall(function()
+        local hum = Svc("Players").LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        memory_write("float", hum.Address + off, 0)
+    end)
+    DCUI.Log.event("suicide " .. tostring(ok))
+    if not ok then DCUI:Notify("Suicide", "No character to kill", 3, "error") end
+end
+sks:Button("Suicide", suicide)
+sks:Keybind("Suicide Key", "None", nil, "Press to kill your character (confirm applies)", "Toggle").onPress = suicide
+
+---------------------------------------------------------------------------------------------
+-- SETTINGS + UTILITIES + AUTOLOAD
+---------------------------------------------------------------------------------------------
 ;(function()
-    local auto = DCUI:GetAutoLoad()
-    if auto then pcall(function() DCUI:LoadConfig(auto) end) end
+    local settings = win:AddSettingsTab()
+    local util = settings:Section("Utilities", "Left")
+    local antiAfk = util:Toggle("Anti AFK", true, nil, "Nudges the mouse by 1 pixel every 8 minutes so Roblox doesn't kick you for being idle")
+
+    do
+        local EVERY = 480
+        local lastNudge, nextCheck, back = tick(), 0, false
+        DCUI:AddHud(function(now)
+            if back then back = false; pcall(mousemoverel, -1, 0) end
+            if now < nextCheck then return end
+            nextCheck = now + 10
+            if not antiAfk.value or now - lastNudge < EVERY then return end
+            local okA, active = pcall(isrbxactive)
+            if okA and active and pcall(mousemoverel, 1, 0) then
+                back, lastNudge = true, now
+                DCUI.Log.event("anti afk nudge")
+            end
+        end)
+    end
+
+    local hideInfo = util:Toggle("Hide Server Info", false, nil, "Replaces the server line top right with your own text")
+    local infoText = util:Textbox("Server Info Text", "DeltaCore V5 | @unlock_ai_bot", nil, "Shown in place of the server line"):DependsOn(hideInfo)
+
+    do
+        local PATH = { "ServerInfo", "Frame", "serverInfo" }
+        local lenAddr, savedLen, labelAddr, pos, nextCheck = nil, nil, nil, nil, 0
+        local carried = _G.__DCUI_HSI
+
+        local function findLabel()
+            local node = Svc("Players").LocalPlayer:FindFirstChild("PlayerGui")
+            for _, n in ipairs(PATH) do node = node and node:FindFirstChild(n) end
+            return node
+        end
+        local function findLength(lbl)
+            local base, text = lbl.Address, lbl.Text
+            if type(text) ~= "string" or #text < 6 then return nil end
+            local needle = text:sub(1, 10)
+            for off = 0x40, 0x3400, 0x8 do
+                local okP, ptr = pcall(memory_read, "uintptr", base + off)
+                if okP and ptr and ptr > 0x10000 and ptr < 0x7FFFFFFFFFFF then
+                    local okS, s = pcall(memory_read, "string", ptr)
+                    if okS and type(s) == "string" and s:sub(1, #needle) == needle then return base + off + 0x10 end
+                end
+            end
+        end
+        local function restore()
+            local okL, lbl = pcall(findLabel)
+            if lenAddr and savedLen and okL and lbl and lbl.Address == labelAddr then
+                local ok, cur = pcall(memory_read, "int", lenAddr)
+                if ok and cur == 0 then pcall(memory_write, "int", lenAddr, savedLen) end
+            end
+            lenAddr, savedLen, labelAddr = nil, nil, nil
+            _G.__DCUI_HSI = nil
+        end
+        DCUI:AddHud(function(now)
+            if carried then
+                local okJ, job = pcall(function() return game.JobId end)
+                if okJ and job == carried.job then
+                    lenAddr, savedLen, labelAddr = carried.lenAddr, carried.savedLen, carried.labelAddr
+                else
+                    _G.__DCUI_HSI = nil
+                end
+                carried = nil
+            end
+            if not hideInfo.value then
+                if lenAddr then restore() end
+                return
+            end
+            if now >= nextCheck then
+                nextCheck = now + 1
+                local ok, lbl = pcall(findLabel)
+                local addr = ok and lbl and lbl.Address
+                if addr ~= labelAddr then
+                    restore()
+                    labelAddr = addr
+                    if lbl then
+                        local okF, la = pcall(findLength, lbl)
+                        lenAddr = okF and la or nil
+                    end
+                end
+                if lenAddr then
+                    local okR, cur = pcall(memory_read, "int", lenAddr)
+                    if okR and cur ~= 0 then
+                        savedLen = cur
+                        pcall(memory_write, "int", lenAddr, 0)
+                    end
+                    _G.__DCUI_HSI = { lenAddr = lenAddr, savedLen = savedLen, labelAddr = labelAddr, job = game.JobId }
+                    local okP, p = pcall(function() return lbl.AbsolutePosition end)
+                    pos = okP and p or pos
+                end
+            end
+            local vp = ctx.vp
+            if lenAddr and pos and vp then
+                local txt = tostring(infoText.value or "")
+                if txt ~= "" then Txt(txt, floor(vp.X - 4 - TW(txt)), floor(pos.Y), T.Text, Z.box) end
+            end
+        end)
+    end
+
+    util:Keybind("Panic Key", "End", nil, "Unloads everything", "Toggle").onPress = function() DCUI:Destroy() end
+    util:Button("Panic", function() DCUI:Destroy() end, "Unloads everything")
 end)()
 
--- ═══════════════════════════════════════════════════════════════════════
--- Финальный print
--- ═══════════════════════════════════════════════════════════════════════
-print("[DeltaCore V6] part 4/4 loaded — ESP/Inv/Skin/Quest/Camera/Movement/Alerts/HitLog/UI-HUD")
-print("[DeltaCore V6] ready! Insert opens the menu")
-DCUI.Boot.featuresAt = tick()
+do
+    local auto = DCUI:GetAutoLoad()
+    if auto then DCUI:LoadConfig(auto) end
+end
+
+-- END OF DELTACORE V5 + RAGE TAB
+print("[DeltaCore] loaded — " .. (DCUI.MenuKey or "Insert") .. " toggles the menu")
